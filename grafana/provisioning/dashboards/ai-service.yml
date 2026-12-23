@@ -1,0 +1,13 @@
+apiVersion: 1
+
+providers:
+  - name: AI service dashboards
+    orgId: 1
+    folder: AI service
+    type: file
+    disableDeletion: false
+    allowUiUpdates: true
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/dashboards
+      

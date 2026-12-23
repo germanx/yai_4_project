@@ -1,0 +1,420 @@
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+from operator import add
+from typing import Annotated, Any, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from src.llm_client import LLMClient
+from src.settings import Settings
+
+# Системный промпт задаёт протокол ReAct для каждого шага графа
+# thought хранит явное рассуждение, а finish завершает цикл
+SYSTEM_PROMPT = (
+    "Ты — простой ReAct-агент. Решай задачу с помощью доступных "
+    "инструментов. Перед каждым действием кратко заполняй поле "
+    "thought: что уже известно и что нужно сделать дальше. Когда "
+    "данных достаточно, вызови finish и передай итоговый ответ "
+    "в поле answer. Вызывай ровно один инструмент за шаг."
+    "Отвечай на вопросы по-русски."
+)
+
+
+# Маленькая локальная база делает инструменты предсказуемыми в учебном примере
+FAQ = {
+    "пароль": (
+        "Пароль можно сбросить на странице профиля " "в разделе «Безопасность»."
+    ),
+    "доставка": ("Стандартная доставка занимает от трёх " "до пяти рабочих дней."),
+    "возврат": ("Товар можно вернуть в течение 14 дней " "после получения."),
+}
+
+
+def search_faq(query: str) -> str:
+    """Ищет ответ в демонстрационной базе частых вопросов."""
+    normalized_query = query.lower()
+    for keyword, answer in FAQ.items():
+        if keyword in normalized_query:
+            return answer
+    return "В базе FAQ подходящего ответа нет."
+
+
+def calculate(left: float, right: float, operation: str) -> str:
+    """Выполняет одну простую арифметическую операцию."""
+    operations: dict[str, Callable[[float, float], float]] = {
+        "add": lambda a, b: a + b,
+        "subtract": lambda a, b: a - b,
+        "multiply": lambda a, b: a * b,
+        "divide": lambda a, b: a / b,
+    }
+
+    if operation not in operations:
+        return f"Неизвестная операция: {operation}."
+    if operation == "divide" and right == 0:
+        return "На ноль делить нельзя."
+
+    result = operations[operation](left, right)
+    return f"Результат: {result:g}."
+
+
+# Модель видит только эти JSON-схемы, а не код функций выше
+# Обязательный thought делает рассуждение частью наблюдаемого протокола
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_faq",
+            "description": ("Ищет ответ в небольшой демонстрационной базе FAQ."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "thought": {
+                        "type": "string",
+                        "description": ("Что уже известно и зачем нужен поиск."),
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Короткий поисковый запрос.",
+                    },
+                },
+                "required": ["thought", "query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "calculate",
+            "description": ("Складывает, вычитает, умножает или делит два числа."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "thought": {
+                        "type": "string",
+                        "description": "Что нужно вычислить и почему.",
+                    },
+                    "left": {"type": "number"},
+                    "right": {"type": "number"},
+                    "operation": {
+                        "type": "string",
+                        "enum": ["add", "subtract", "multiply", "divide"],
+                    },
+                },
+                "required": ["thought", "left", "right", "operation"],
+            },
+        },
+    },
+    # finish — служебный инструмент вместо свободного текстового ответа
+    # Такой вызов даёт единый формат Thought → Action → Final Answer
+    {
+        "type": "function",
+        "function": {
+            "name": "finish",
+            "description": "Завершает работу, когда ответ уже собран.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "thought": {
+                        "type": "string",
+                        "description": "Почему данных уже достаточно.",
+                    },
+                    "answer": {
+                        "type": "string",
+                        "description": "Итоговый ответ пользователю.",
+                    },
+                },
+                "required": ["thought", "answer"],
+            },
+        },
+    },
+]
+
+
+# Реестр нужен узлу tools для вызова функции по имени, которое вернула модель
+# finish отсутствует в реестре, потому что он не выполняет внешнее действие
+TOOL_FUNCTIONS = {
+    "search_faq": search_faq,
+    "calculate": calculate,
+}
+
+
+# Один элемент журнала соответствует шагу Thought → Action → Observation
+@dataclass
+class AgentStep:
+    thought: str
+    action: str
+    observation: str | None
+
+
+# Результат отделяет публичный ответ от истории и диагностического журнала
+@dataclass
+class AgentResult:
+    answer: str
+    messages: list[dict[str, Any]]
+    trace: list[AgentStep]
+
+
+class AgentState(TypedDict):
+    # Новые сообщения дописываются в конец, вместо замены всей истории
+    messages: Annotated[list[dict[str, Any]], add]
+    # Журнал накапливается по тому же принципу на каждом вызове инструмента
+    trace: Annotated[list[AgentStep], add]
+    # Счётчик шагов нужен для ограничения числа обращений к модели
+    steps: int
+    # max_steps ограничивает число дорогих обращений к модели
+    max_steps: int
+    # Непустой final_answer служит сигналом для завершения графа
+    final_answer: str | None
+
+
+class SimpleReActAgent:
+    """Минимальный ReAct-агент с явным журналом шагов."""
+
+    def __init__(
+        self,
+        llm_client: LLMClient,
+        settings: Settings,
+        max_steps: int = 6,
+    ) -> None:
+        if max_steps < 1:
+            raise ValueError("max_steps должен быть положительным")
+
+        self._llm_client = llm_client
+        self._model = settings.default_model
+        self._max_tokens = settings.max_tokens
+        self._max_steps = max_steps
+
+        # Граф имеет цикл agent → tools → agent и две точки выхода
+        # Собранный граф создаётся один раз и переиспользуется в сервисе
+        builder = StateGraph(AgentState)
+
+        # agent обращается к модели, tools выполняет выбранные действия
+        # limit формирует контролируемый ответ при превышении лимита
+        builder.add_node("agent", self._call_model)
+        builder.add_node("tools", self._execute_tools)
+        builder.add_node("limit", self._stop_at_limit)
+
+        # Каждый новый запуск графа всегда начинается с обращения к модели
+        builder.add_edge(START, "agent")
+
+        # После модели либо выполняем tool_calls, либо завершаем граф
+        builder.add_conditional_edges(
+            "agent",
+            self._route_after_model,
+            {"tools": "tools", "end": END},
+        )
+
+        # После инструментов продолжаем цикл, завершаемся или идём в limit
+        builder.add_conditional_edges(
+            "tools",
+            self._route_after_tools,
+            {"agent": "agent", "limit": "limit", "end": END},
+        )
+        builder.add_edge("limit", END)
+        self._graph = builder.compile()
+
+    async def run(
+        self,
+        message: str,
+        history: list[dict[str, Any]] | None = None,
+    ) -> AgentResult:
+        """Выполняет ход и возвращает обновлённую историю."""
+        # копия защищает переданный список от изменения внутри агента
+        messages = list(history or [])
+
+        # Системный промпт добавляется только в начале диалога
+        if not any(item.get("role") == "system" for item in messages):
+            messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
+
+        # Один вызов run соответствует одной новой реплике пользователя
+        messages.append({"role": "user", "content": message})
+
+        # steps и trace начинаются заново, а messages могут прийти из сессии
+        state = await self._graph.ainvoke(
+            {
+                "messages": messages,
+                "trace": [],
+                "steps": 0,
+                "max_steps": self._max_steps,
+                "final_answer": None,
+            }
+        )
+
+        answer = state["final_answer"]
+        if answer is None:
+            # Запасная ветка нужна, если провайдер проигнорировал tool_choice
+            answer = self._last_assistant_text(state["messages"])
+
+        return AgentResult(
+            answer=answer,
+            messages=state["messages"],
+            trace=state["trace"],
+        )
+
+    async def _call_model(self, state: AgentState) -> dict[str, Any]:
+        # required заставляет модель выбирать действие или служебный finish
+        response = await self._llm_client.create_chat_completion(
+            model=self._model,
+            messages=state["messages"],
+            tools=TOOLS,
+            tool_choice="required",
+            temperature=0,
+            max_tokens=self._max_tokens,
+        )
+        message = response.choices[0].message
+
+        # Объект SDK превращается в словарь для хранения в сессии
+        return {
+            "messages": [self._serialize_assistant_message(message)],
+            "steps": state["steps"] + 1,
+        }
+
+    async def _execute_tools(self, state: AgentState) -> dict[str, Any]:
+        assistant_message = state["messages"][-1]
+        tool_messages: list[dict[str, Any]] = []
+        trace: list[AgentStep] = []
+        final_answer: str | None = None
+
+        # Каждый tool_call получает ответ с тем же tool_call_id
+        # Без парного tool-сообщения OpenAI-совместимый API отклонит историю
+        for call in assistant_message.get("tool_calls", []):
+            name = call["function"]["name"]
+            call_id = call["id"]
+
+            try:
+                arguments = json.loads(call["function"]["arguments"])
+
+                # thought записывается в trace, но не передаётся функции
+                thought = str(arguments.pop("thought", ""))
+
+                if name == "finish":
+                    # finish сохраняет финальный ответ и завершает ReAct-цикл
+                    final_answer = str(arguments.get("answer", ""))
+                    observation = "Итоговый ответ принят."
+                else:
+                    # Остальные имена разрешаются через безопасный реестр
+                    function = TOOL_FUNCTIONS[name]
+                    observation = function(**arguments)
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                # Ошибка инструмента становится наблюдением, а не роняет граф
+                thought = ""
+                observation = f"Инструмент не выполнен: {exc}"
+
+            # trace нужен для объяснения и диагностики поведения агента
+            trace.append(
+                AgentStep(
+                    thought=thought,
+                    action=name,
+                    observation=None if name == "finish" else observation,
+                )
+            )
+
+            # id связывает результат с конкретным вызовом модели
+            tool_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": observation,
+                }
+            )
+
+        # После finish сохраняем assistant-сообщение для нового хода
+        # Так история остаётся валидной при следующем вызове run
+        if final_answer is not None:
+            tool_messages.append({"role": "assistant", "content": final_answer})
+
+        return {
+            "messages": tool_messages,
+            "trace": trace,
+            "final_answer": final_answer,
+        }
+
+    def _route_after_model(self, state: AgentState) -> str:
+        # Отсутствие tool_calls означает обычный текстовый ответ модели
+        message = state["messages"][-1]
+        if message.get("tool_calls"):
+            return "tools"
+        return "end"
+
+    def _route_after_tools(self, state: AgentState) -> str:
+        # finish имеет приоритет над лимитом, потому что ответ уже готов
+        if state["final_answer"] is not None:
+            return "end"
+        if state["steps"] >= state["max_steps"]:
+            return "limit"
+        return "agent"
+
+    def _stop_at_limit(self, state: AgentState) -> dict[str, Any]:
+        # Контролируемая остановка защищает от бесконечного агентного цикла
+        answer = "Не удалось завершить задачу за отведённое число шагов."
+        return {
+            "messages": [{"role": "assistant", "content": answer}],
+            "final_answer": answer,
+        }
+
+    @staticmethod
+    def _serialize_assistant_message(message: Any) -> dict[str, Any]:
+        # SDK возвращает объект, а SessionStore будет хранить обычные словари
+        payload: dict[str, Any] = {
+            "role": "assistant",
+            "content": message.content,
+        }
+        if message.tool_calls:
+            payload["tool_calls"] = [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": call.function.arguments,
+                    },
+                }
+                for call in message.tool_calls
+            ]
+        return payload
+
+    @staticmethod
+    def _last_assistant_text(messages: list[dict[str, Any]]) -> str:
+        for message in reversed(messages):
+            if message.get("role") == "assistant" and message.get("content"):
+                return str(message["content"])
+        return "Агент не вернул ответ."
+
+
+async def main() -> None:
+    from src.settings import get_settings
+
+    def print_steps(result: AgentResult) -> None:
+        print("Шаги агента:")
+        for number, step in enumerate(result.trace, start=1):
+            print(f"{number}. Thought: {step.thought}")
+            print(f"   Action: {step.action}")
+            if step.observation is not None:
+                print(f"   Observation: {step.observation}")
+
+        print(f"Ответ: {result.answer}")
+
+    settings = get_settings()
+    llm_client = LLMClient(settings)
+    agent = SimpleReActAgent(llm_client, settings)
+
+    try:
+        result = await agent.run(
+            "Узнай срок возврата товара и умножь число дней на два."
+        )
+        print_steps(result)
+
+        result = await agent.run(
+            "А теперь вычти из результата 5.",
+            history=result.messages,
+        )
+        print_steps(result)
+    finally:
+        await llm_client.close()
+
+
+if __name__ == "__main__":
+    import asyncio
+
+    asyncio.run(main())
