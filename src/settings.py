@@ -13,25 +13,20 @@ class Settings(BaseSettings):
     )
 
     openai_api_key: str
-    base_url: str
-    default_model: str = "http://localhost:11434/v1"
+    base_url: str  = "http://host.docker.internal:11434/v1"
+    default_model: str =  "qwen2.5:7b"
     max_tokens: int = 1000
     log_level: str = "INFO"
     debug: bool = False
-    
-    qdrant_host: str = "qdrant"
-    qdrant_port: int = 6333 
 
+    booking_service_url: str = "http://booking-service:8671"
+    
     batch_size: int = 8
     batch_window_ms: int = 200 
     
     max_concurrent_requests: int = 2 
-    chat_rate_limit: str = "10/minute" 
+    chat_rate_limit: str = "100/minute" 
     rate_limit_retry_after: int = 60 
-
-    rag_collection_name: str = "course_rag"
-    embedding_model_name: str = "intfloat/multilingual-e5-base"
-    rag_top_k: int = 3 
 
     @field_validator("max_tokens")
     @classmethod

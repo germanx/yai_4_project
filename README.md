@@ -1,11 +1,10 @@
-# FastAPI
+# Sprint 4 - Project
 
 ## py install
 uv init 
 uv sync
 
 source .venv/bin/activate
-uv add --dev pip
 
 uv add "fastapi[standard]"
 uv add openai
@@ -14,16 +13,11 @@ uv add pydantic-settings
 
 uv add --dev pytest
 
-uv add qdrant-client
-
 > специализированные инструменты для чтения SSE-потоков
 uv add --dev httpx-sse
 
 > rate-limiter
 uv add slowapi
-
-> rag
-uv add numpy torch sentence-transformers
 
 > user agent
 uv add langgraph
@@ -33,6 +27,7 @@ uv add structlog
 
 > user agent
 uv add prometheus-fastapi-instrumentator prometheus-client
+выведи список аэропортов
 
 ## ollama
 ollama run qwen2.5:7b
@@ -65,23 +60,26 @@ docker run --env-file=.env -p 8000:8000 my-service
 ## Project CLI
 uvx --from ./agent-cli ai-flight-chat http://localhost:8000
 
---------------------------------------------------------------
-### Задание 5 из 6
-curl http://localhost:8000/rag/query
+### Requests
+выведи список аэропортов
 
-> Создайте коллекцию
-curl -X PUT http://localhost:6333/collections/example_collection \
+curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
-  -d '{
-    "vectors": {
-      "size": 4,
-      "distance": "Cosine"
-    }
-  }'
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Выведи список аэропортов"}'
 
-docker compose down --volumes
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Какой код аэропорта Пулково"}'
 
+  curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Выведи список рейсов"}'
 
+curl -X POST http://127.0.0.1:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"тветь одним словом: 2+2"}'
+
+--------------------------------------------------------------
 ## Асинхронная обработка и streaming ответов
 
 ### Задание 3 из 6
@@ -119,7 +117,6 @@ for line in sys.stdin:
 print()'
 
 
-### Задание 4 из 6
 uv run python scripts/stream_chat.py "Ответь: зачем нужен streaming?"
 
 

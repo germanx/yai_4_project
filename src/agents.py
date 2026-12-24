@@ -1,3 +1,4 @@
+import inspect
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -5,6 +6,8 @@ from operator import add
 from typing import Annotated, Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+
+import httpx
 
 from src.llm_client import LLMClient
 from src.settings import Settings
@@ -19,26 +22,7 @@ SYSTEM_PROMPT = (
     "в поле answer. Вызывай ровно один инструмент за шаг."
     "Отвечай на вопросы по-русски."
 )
-
-
-# Маленькая локальная база делает инструменты предсказуемыми в учебном примере
-FAQ = {
-    "пароль": (
-        "Пароль можно сбросить на странице профиля " "в разделе «Безопасность»."
-    ),
-    "доставка": ("Стандартная доставка занимает от трёх " "до пяти рабочих дней."),
-    "возврат": ("Товар можно вернуть в течение 14 дней " "после получения."),
-}
-
-
-def search_faq(query: str) -> str:
-    """Ищет ответ в демонстрационной базе частых вопросов."""
-    normalized_query = query.lower()
-    for keyword, answer in FAQ.items():
-        if keyword in normalized_query:
-            return answer
-    return "В базе FAQ подходящего ответа нет."
-
+    
 
 def calculate(left: float, right: float, operation: str) -> str:
     """Выполняет одну простую арифметическую операцию."""
@@ -64,21 +48,59 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "search_faq",
-            "description": ("Ищет ответ в небольшой демонстрационной базе FAQ."),
+            "name": "airport_list",
+            "description": (
+                "Выполняет пустой запрос без фильтров и получает полный список аэропортов. "
+                "Возвращает список словарей (list[dict]) со структурой: "
+                "[{'code': str, 'name': str, 'city': str}]."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "thought": {
                         "type": "string",
-                        "description": ("Что уже известно и зачем нужен поиск."),
-                    },
-                    "query": {
-                        "type": "string",
-                        "description": "Короткий поисковый запрос.",
+                        "description": "Краткое обоснование, зачем требуется получить список аэропортов.",
                     },
                 },
-                "required": ["thought", "query"],
+                "required": ["thought"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "flight_list",
+            "description": (
+                "Получает список рейсов. Нужно передать коды аэропортов вылета и прилёта, а также дату вылета. "
+                "Возвращает список словарей (list[dict]) со структурой: "
+                "[{'flight_id': str, 'origin': str, 'destination': str, 'departure_at': str, "
+                "'arrival_at': str, 'direct': bool, 'price': number, 'currency': str, 'seats_available': int}]."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "thought": {
+                        "type": "string",
+                        "description": "Краткое обоснование, зачем требуется получить список рейсов.",
+                    },
+                    "origin": {
+                        "type": "string",
+                        "description": "Код IATA аэропорта вылета (например, SVO).",
+                    },
+                    "destination": {
+                        "type": "string",
+                        "description": "Код IATA аэропорта прилёта (например, LED).",
+                    },
+                    "departure_date": {
+                        "type": "string",
+                        "description": "Дата вылета.",
+                    },
+                    "direct_only": {
+                        "type": "boolean",
+                        "description": "Только прямые рейсы.",
+                    },
+                },
+                "required": ["thought", "origin", "destination", "departure_date"],
             },
         },
     },
@@ -131,14 +153,6 @@ TOOLS = [
 ]
 
 
-# Реестр нужен узлу tools для вызова функции по имени, которое вернула модель
-# finish отсутствует в реестре, потому что он не выполняет внешнее действие
-TOOL_FUNCTIONS = {
-    "search_faq": search_faq,
-    "calculate": calculate,
-}
-
-
 # Один элемент журнала соответствует шагу Thought → Action → Observation
 @dataclass
 class AgentStep:
@@ -179,11 +193,18 @@ class SimpleReActAgent:
     ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps должен быть положительным")
-
         self._llm_client = llm_client
         self._model = settings.default_model
         self._max_tokens = settings.max_tokens
         self._max_steps = max_steps
+        self._booking_service_url = settings.booking_service_url.rstrip("/")
+
+        # Реестр привязываем к методам экземпляра (self)
+        self._tool_functions: dict[str, Callable[..., Any]] = {
+            "airport_list": self._airport_list,
+            "flight_list": self._flight_list,
+            "calculate": calculate,
+        }
 
         # Граф имеет цикл agent → tools → agent и две точки выхода
         # Собранный граф создаётся один раз и переиспользуется в сервисе
@@ -293,10 +314,14 @@ class SimpleReActAgent:
                     final_answer = str(arguments.get("answer", ""))
                     observation = "Итоговый ответ принят."
                 else:
-                    # Остальные имена разрешаются через безопасный реестр
-                    function = TOOL_FUNCTIONS[name]
-                    observation = function(**arguments)
-            except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                    # Остальные имена разрешаются через реестр экземпляра
+                    function = self._tool_functions[name]
+                    result = function(**arguments)
+                    if inspect.isawaitable(result):
+                        observation = await result
+                    else:
+                        observation = result
+            except (KeyError, TypeError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
                 # Ошибка инструмента становится наблюдением, а не роняет граф
                 thought = ""
                 observation = f"Инструмент не выполнен: {exc}"
@@ -315,7 +340,7 @@ class SimpleReActAgent:
                 {
                     "role": "tool",
                     "tool_call_id": call_id,
-                    "content": observation,
+                    "content": observation if isinstance(observation, str) else json.dumps(observation, ensure_ascii=False),
                 }
             )
 
@@ -382,6 +407,47 @@ class SimpleReActAgent:
         return "Агент не вернул ответ."
 
 
+    async def _airport_list(self) -> list[dict[str, str]]:
+        """Отправляет пустой запрос и получает полный список аэропортов."""
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(f"{self._booking_service_url}/airports")
+                response.raise_for_status()
+                return response.json()
+        except httpx.HTTPError as e:
+            raise RuntimeError(f"Ошибка при запросе к booking-service: {e}") from e
+
+
+    async def _flight_list(
+        self,
+        origin: str | None = None,
+        destination: str | None = None,
+        departure_date: str | None = None,
+        direct_only: bool | None = None,
+    ) -> list[dict[str, Any]]:
+        """Получает список доступных рейсов."""
+        params: dict[str, Any] = {}
+        if origin:
+            params["origin"] = origin
+        if destination:
+            params["destination"] = destination
+        if departure_date:
+            params["departure_date"] = departure_date
+        if direct_only is not None:
+            params["direct_only"] = direct_only
+
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(
+                    f"{self._booking_service_url}/flights",
+                    params=params,
+                )
+                response.raise_for_status()
+                return response.json()
+        except httpx.HTTPError as e:
+            raise RuntimeError(f"Ошибка при запросе к booking-service: {e}") from e
+
+
 async def main() -> None:
     from src.settings import get_settings
 
@@ -401,7 +467,7 @@ async def main() -> None:
 
     try:
         result = await agent.run(
-            "Узнай срок возврата товара и умножь число дней на два."
+            "Выведи список кодов аэропортов."
         )
         print_steps(result)
 

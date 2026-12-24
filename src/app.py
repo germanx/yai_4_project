@@ -31,11 +31,6 @@ from src.rate_limit import (
 import asyncio
 from pathlib import Path
 
-from qdrant_client import AsyncQdrantClient
-from sentence_transformers import SentenceTransformer
-
-from src.rag_pipeline import RAGPipeline, initialize_rag_collection
-
 from typing import Annotated, Any, Literal
 from src.agents import AgentResult, SimpleReActAgent
 
@@ -74,6 +69,7 @@ class AgentChatService:
 
     async def chat(
         self,
+        user_id: str,
         session_id: str,
         message: str,
     ) -> AgentResult:
@@ -99,34 +95,10 @@ class AgentChatService:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
-    # logging.basicConfig(level=settings.log_level)
     logger.setLevel(settings.log_level)
 
-    app.state.qdrant_client = AsyncQdrantClient(
-        host=settings.qdrant_host,
-        port=settings.qdrant_port,
-    )
     app.state.llm_client = LLMClient(settings)
-    await initialize_rag_collection(
-        app.state.qdrant_client,
-        settings.rag_collection_name,
-        Path("rag-data/corpus.json"),
-        Path("rag-data/vecs.npy"),
-    )
-    embedding_model = await asyncio.to_thread(
-        SentenceTransformer,
-        settings.embedding_model_name,
-    )
-    app.state.rag_pipeline = RAGPipeline(
-        qdrant_client=app.state.qdrant_client,
-        embedding_model=embedding_model,
-        llm_client=app.state.llm_client,
-        collection_name=settings.rag_collection_name,
-        model_name=settings.default_model,
-        top_k=settings.rag_top_k,
-    )
 
-    app.state.llm_client = LLMClient(settings)
     agent = SimpleReActAgent(app.state.llm_client, settings)
     app.state.agent_chat_service = AgentChatService(agent) 
 
@@ -146,7 +118,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     await app.state.batch_processor.stop()
     await app.state.llm_client.close()
-    await app.state.qdrant_client.close()
 
 
 limiter = get_limiter()
@@ -224,6 +195,11 @@ instrumentator.instrument(app).expose(app)
 class AgentChatRequest(BaseModel):
     # ID сессии передаётся пользователем
     # Любая строка до 64 символов. Разрешена латиница, цифры, _ и -
+    user_id: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]+$",
+    )
     session_id: str = Field(
         min_length=1,
         max_length=64,
@@ -245,6 +221,14 @@ class ChatMessage(BaseModel):
         description="Содержимое сообщения.",
     )
 
+
+class UserRequest(BaseModel):
+    message: str = Field(
+        ...,
+        min_length=1,
+        max_length=4000,
+        description="Содержимое сообщения пользователя.",
+    )
 
 class ChatRequest(BaseModel):
     messages: list[ChatMessage] = Field(
@@ -396,42 +380,13 @@ def get_openai_client(request: Request) -> AsyncOpenAI:
     return app.state.openai_client 
 
 
-
-
-def get_rag_pipeline(request: Request) -> RAGPipeline:
-    return request.app.state.rag_pipeline
-
-
-class RAGRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=4000)
-
-
-class RAGSource(BaseModel):
-    text: str
-    score: float
-
-
-class RAGResponse(BaseModel):
-    answer: str
-    sources: list[RAGSource]
-
-
-@app.post("/rag/query", response_model=RAGResponse)
-async def rag_query(
-    payload: RAGRequest,
-    pipeline: Annotated[RAGPipeline, Depends(get_rag_pipeline)],
-) -> RAGResponse:
-    result = await pipeline.answer(payload.question)
-    return RAGResponse.model_validate(result) 
-
-
 def get_agent_chat_service(
     request: Request,
 ) -> AgentChatService:
     return request.app.state.agent_chat_service
 
 
-@app.post("/agent/chat", response_model=AgentChatResponse)
+@app.post("/chat", response_model=AgentChatResponse)
 async def agent_chat(
     payload: AgentChatRequest,
     service: Annotated[
@@ -440,6 +395,7 @@ async def agent_chat(
     ],
 ) -> AgentChatResponse:
     result = await service.chat(
+        payload.user_id,
         payload.session_id,
         payload.message,
     )
@@ -460,7 +416,7 @@ def classify_openai_error(exc: OpenAIError) -> str | None:
     return None
 
 
-@app.post("/chat", response_model=ChatResponse)
+@app.post("/llm/chat", response_model=ChatResponse)
 @limiter.limit(get_chat_rate_limit)
 async def chat(
     request: Request,

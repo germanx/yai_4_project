@@ -2,7 +2,6 @@ from collections.abc import Callable
 
 from prometheus_client import Counter, Histogram
 from prometheus_fastapi_instrumentator.metrics import Info
-from qdrant_client.http import model
 
 REQUEST_LATENCY = Histogram(
     "ai_request_latency_seconds",
