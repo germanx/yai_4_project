@@ -84,7 +84,8 @@ class AgentChatService:
         async with lock:
             history = self._histories.get(session_id)
             result = await self._agent.run(
-                message,
+                f"[user_id: {user_id}] {message}",
+                user_id=user_id,
                 history=history,
             )
             self._histories[session_id] = result.messages

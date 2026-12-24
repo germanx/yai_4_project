@@ -24,24 +24,6 @@ SYSTEM_PROMPT = (
 )
     
 
-def calculate(left: float, right: float, operation: str) -> str:
-    """Выполняет одну простую арифметическую операцию."""
-    operations: dict[str, Callable[[float, float], float]] = {
-        "add": lambda a, b: a + b,
-        "subtract": lambda a, b: a - b,
-        "multiply": lambda a, b: a * b,
-        "divide": lambda a, b: a / b,
-    }
-
-    if operation not in operations:
-        return f"Неизвестная операция: {operation}."
-    if operation == "divide" and right == 0:
-        return "На ноль делить нельзя."
-
-    result = operations[operation](left, right)
-    return f"Результат: {result:g}."
-
-
 # Модель видит только эти JSON-схемы, а не код функций выше
 # Обязательный thought делает рассуждение частью наблюдаемого протокола
 TOOLS = [
@@ -104,29 +86,6 @@ TOOLS = [
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "calculate",
-            "description": ("Складывает, вычитает, умножает или делит два числа."),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "thought": {
-                        "type": "string",
-                        "description": "Что нужно вычислить и почему.",
-                    },
-                    "left": {"type": "number"},
-                    "right": {"type": "number"},
-                    "operation": {
-                        "type": "string",
-                        "enum": ["add", "subtract", "multiply", "divide"],
-                    },
-                },
-                "required": ["thought", "left", "right", "operation"],
-            },
-        },
-    },
     # finish — служебный инструмент вместо свободного текстового ответа
     # Такой вызов даёт единый формат Thought → Action → Final Answer
     {
@@ -147,6 +106,30 @@ TOOLS = [
                     },
                 },
                 "required": ["thought", "answer"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_booking",
+            "description": (
+                "Создаёт бронирование на выбранный рейс для пользователя. "
+                "Нужно передать идентификатор пользователя и идентификатор рейса."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "thought": {
+                        "type": "string",
+                        "description": "Краткое обоснование, зачем создаётся бронирование.",
+                    },
+                    "flight_id": {
+                        "type": "string",
+                        "description": "Идентификатор рейса (flight_id), полученный из списка рейсов.",
+                    },
+                },
+                "required": ["thought", "flight_id"],
             },
         },
     },
@@ -180,6 +163,7 @@ class AgentState(TypedDict):
     max_steps: int
     # Непустой final_answer служит сигналом для завершения графа
     final_answer: str | None
+    user_id: str
 
 
 class SimpleReActAgent:
@@ -203,7 +187,7 @@ class SimpleReActAgent:
         self._tool_functions: dict[str, Callable[..., Any]] = {
             "airport_list": self._airport_list,
             "flight_list": self._flight_list,
-            "calculate": calculate,
+            "create_booking": self._create_booking,
         }
 
         # Граф имеет цикл agent → tools → agent и две точки выхода
@@ -238,6 +222,7 @@ class SimpleReActAgent:
     async def run(
         self,
         message: str,
+        user_id: str,
         history: list[dict[str, Any]] | None = None,
     ) -> AgentResult:
         """Выполняет ход и возвращает обновлённую историю."""
@@ -258,6 +243,7 @@ class SimpleReActAgent:
                 "trace": [],
                 "steps": 0,
                 "max_steps": self._max_steps,
+                "user_id": user_id,
                 "final_answer": None,
             }
         )
@@ -315,6 +301,9 @@ class SimpleReActAgent:
                     observation = "Итоговый ответ принят."
                 else:
                     # Остальные имена разрешаются через реестр экземпляра
+                    if name == "create_booking":
+                        arguments["user_id"] = state["user_id"]
+
                     function = self._tool_functions[name]
                     result = function(**arguments)
                     if inspect.isawaitable(result):
@@ -334,7 +323,6 @@ class SimpleReActAgent:
                     observation=None if name == "finish" else observation,
                 )
             )
-
             # id связывает результат с конкретным вызовом модели
             tool_messages.append(
                 {
@@ -446,6 +434,29 @@ class SimpleReActAgent:
                 return response.json()
         except httpx.HTTPError as e:
             raise RuntimeError(f"Ошибка при запросе к booking-service: {e}") from e
+
+
+    async def _create_booking(
+        self,
+        user_id: str,
+        flight_id: str,
+    ) -> dict[str, Any]:
+        """Отправляет POST-запрос на создание бронирования."""
+        payload = {
+            "user_id": user_id,
+            "flight_id": flight_id,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.post(
+                    f"{self._booking_service_url}/bookings",
+                    json=payload,
+                )
+                response.raise_for_status()
+                return response.json()
+        except httpx.HTTPError as e:
+            raise RuntimeError(f"Ошибка при создании бронирования в booking-service: {e}") from e
+
 
 
 async def main() -> None:
