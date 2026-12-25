@@ -170,6 +170,17 @@ def test_lists_airports_and_selects_code_by_city(
     assert response.json()["answer"] == "Код аэропорта Казани: KZN"
     assert "Казань" in llm.messages_seen[1][-1]["content"]
 
+    metrics_response = client.get("/metrics")
+    metrics_text = metrics_response.text
+    assert metrics_response.status_code == 200
+    assert "http_requests_total" in metrics_text
+    assert 'ai_agent_tool_calls_total{result="success",tool="airport_list"}' in metrics_text
+    assert (
+        'ai_booking_service_requests_total{operation="list_airports",status="200"}'
+        in metrics_text
+    )
+    assert 'ai_request_max_latency_seconds{endpoint="/chat"}' in metrics_text
+
 
 def test_rejects_airport_code_not_returned_by_service(
     monkeypatch: pytest.MonkeyPatch,

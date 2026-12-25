@@ -105,6 +105,8 @@ curl http://localhost:8000/chat \
 
 uv run pytest -q tests/test_agents.py tests/test_settings.py tests/test_rate_limit.py
 curl -sS -o /tmp/booking-openapi.json -w 'HTTP %{http_code}\n' http://localhost:8671/openapi.json && python -c 'import json; d=json.load(open("/tmp/booking-openapi.json")); print(json.dumps(d["paths"]["/bookings/{booking_id}"]["delete"], indent=2))'
+
+
 --------------------------------------------------------------
 ## Асинхронная обработка и streaming ответов
 
@@ -243,79 +245,33 @@ uv run python scripts/check_rate_limit.py
 uv run pytest -s tests/test_rate_limit.py 
 
 
-## RAG
-curl -L -o corpus.json "https://code.s3.yandex.net/ai-engineer/Chroma%20%D0%B8%20Qdrant/corpus.json"
-uv run python scripts/simple_create_embeddings.py
-
-### Задание 2 из 3 - pipeline
-curl -X POST http://localhost:8000/rag/query \
-  -H "Content-Type: application/json" \
-  -d '{"question": "Как передаётся токен авторизации при обращении к API?"}'
-  
-### Задание 3 из 3 - benchmark
-  uv run python scripts/benchmark_rag.py
-
-## Agent
-BASE_URL=http://localhost:11434/v1 QDRANT_HOST=localhost uv run python -m src.agents
-
-### Задание 3 из 4
-
-curl -X POST http://localhost:8000/agent/chat \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "session_id": "return-demo",
-    "message": "Узнай срок возврата и удвой его."
-  }'
-  
-### Задание 4 из 4
-BASE_URL=http://localhost:11434/v1 QDRANT_HOST=localhost uv run python scripts/check_agent_sessions.py
-
 
 ## Observability
 
-### Задание 3 из 4
-curl -X POST http://127.0.0.1:8000/chat \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {"role": "user", "content": "Ответь одним словом: 2+2"}
-    ]
-  }'
+### Prometheus
+Запустите стек из корня проекта командой `docker compose up --build`. Prometheus регулярно собирает метрики ИИ-сервиса по адресу `http://api:8000/metrics` (интервал — 15 секунд).
 
-  tail -n 1 logs/app.jsonl
+Метрики доступны по адресу `http://localhost:8000/metrics`; Prometheus — `http://localhost:9090`; Grafana — `http://localhost:3000`.
 
-### Задание 4 из 4
-BASE_URL=http://localhost:11434/v1 QDRANT_HOST=localhost uv run python scripts/analyze_llm_logs.py
+Grafana автоматически подключает Prometheus как datasource и загружает дашборд **Эксплуатация ИИ-сервиса** из пяти панелей: нагрузка и rate limit; p50/p95/p99 и максимальная задержка по endpoint; доли клиентских/серверных ошибок и ошибки booking-service по статусу; токены по модели за выбранный период; число вызовов инструментов агента за выбранный период.
+
+Сервис публикует стандартные HTTP-метрики и собственные метрики запросов/токенов LLM, latency, вызовов инструментов и запросов к booking-service. Метрики сервиса доступны на `http://localhost:8000/metrics`.
+
+Метрики: `http://localhost:9090/targets` в папке `ai-service`.
 
 
-## Prometheus
-### Задание 3 из 4
-curl http://localhost:9000/metrics
+#### Панели
 
-### Задание 4 из 4
-curl http://localhost:8000/metrics
-
-http://localhost:9090/
-
-curl -X POST http://localhost:8000/chat \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {
-        "role": "user",
-        "content": "Сколько будет 2 + 2?"
-      }
-    ]
-  }'
+1. **Нагрузка и отклонения по лимиту** показывает запросы в секунду отдельно по эндпоинтам, а также частоту отклонений `429`. Рост линии эндпоинта указывает на увеличение нагрузки; рост отклонений — что клиенты чаще упираются в настроенный лимит.
+2. **Время ответа по эндпоинтам** сравнивает медиану (`p50`) с хвостовыми задержками (`p95`, `p99`) и самым долгим запросом с момента запуска процесса. Если высокие перцентили растут быстрее медианы, медленнее становится часть запросов; сравнение линий помогает найти проблемный эндпоинт.
+3. **Ошибки API и booking-service** показывает доли клиентских `4xx` и серверных `5xx` по эндпоинтам, а также ошибки внутренних запросов по операции и статусу. Рост `4xx` может указывать на некорректные запросы, рост `5xx` — на сбои API; статус booking-service помогает отличить HTTP-ошибки от таймаутов и ошибок соединения.
+4. **Токены по модели за выбранный период** суммирует потребление каждой LLM-модели в выбранном диапазоне времени. Сравнивайте модели и периоды, чтобы заметить изменение общего расхода и его распределения.
+5. **Вызовы инструментов за выбранный период** показывает число вызовов каждого инструмента агента. Изменение количества или распределения вызовов помогает заметить сдвиги в сценариях поиска рейсов и управления бронированиями.
 
 
-## Grafana
+
+### Grafana
 Откройте http://localhost:3000. При первом локальном входе используйте имя пользователя admin и пароль admin: Grafana сразу предложит заменить стандартный пароль.
 Затем откройте http://localhost:3000/explore
+Дашборд **Эксплуатация ИИ-сервиса** доступен в разделе **Dashboards**.
 
-### Создание дашборда
-http://localhost:3000/dashboards
-
-
-### Задание 3 из 4
-docker compose up --force-recreate grafana

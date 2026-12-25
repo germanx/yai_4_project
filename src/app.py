@@ -47,6 +47,7 @@ from src.logging_config import configure_logging
 
 from prometheus_fastapi_instrumentator import Instrumentator, metrics
 from src.metrics import observe_ai_metrics
+from src.metrics import observe_llm_tokens
 
 
 configure_logging()
@@ -354,6 +355,14 @@ async def chat_stream(
             )
 
             async for chunk in stream:
+                usage = getattr(chunk, "usage", None)
+                total_tokens = getattr(usage, "total_tokens", None)
+                if isinstance(total_tokens, int):
+                    observe_llm_tokens(
+                        payload.model or settings.default_model,
+                        total_tokens,
+                    )
+
                 if not chunk.choices:
                     continue
 

@@ -2,6 +2,8 @@ import asyncio
 from types import SimpleNamespace
 from typing import Any
 
+from prometheus_client import REGISTRY, generate_latest
+
 from src.llm_client import LLMClient
 from src.settings import Settings
 
@@ -24,7 +26,7 @@ class FakeAsyncOpenAI:
         await self.both_started.wait()
         await self.release_requests.wait()
         self.active -= 1
-        return kwargs
+        return SimpleNamespace(usage=SimpleNamespace(total_tokens=5))
 
     async def close(self) -> None:
         return None
@@ -48,7 +50,10 @@ def test_llm_client_limits_concurrent_model_requests(
     async def run_requests() -> list[dict[str, Any]]:
         tasks = [
             asyncio.create_task(
-                client.create_chat_completion(request=index)
+                client.create_chat_completion(
+                    request=index,
+                    model="test-model",
+                )
             )
             for index in range(3)
         ]
@@ -63,3 +68,6 @@ def test_llm_client_limits_concurrent_model_requests(
 
     assert len(results) == 3
     assert fake_client.max_active == 2
+    metrics_text = generate_latest(REGISTRY).decode()
+    assert 'ai_llm_requests_total{model="test-model",result="success"} 3.0' in metrics_text
+    assert 'ai_llm_token_usage_total{model="test-model"} 15.0' in metrics_text

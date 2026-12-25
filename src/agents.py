@@ -4,6 +4,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from operator import add
+from time import perf_counter
 from typing import Annotated, Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -11,6 +12,10 @@ from langgraph.graph import END, START, StateGraph
 import httpx
 
 from src.llm_client import LLMClient
+from src.metrics import (
+    observe_agent_tool,
+    observe_booking_service_request,
+)
 from src.settings import Settings
 
 
@@ -650,6 +655,8 @@ class SimpleReActAgent:
         for call in assistant_message.get("tool_calls", []):
             name = call["function"]["name"]
             call_id = call["id"]
+            tool_started = perf_counter()
+            tool_result = "error"
 
             try:
                 arguments = json.loads(call["function"]["arguments"])
@@ -672,6 +679,7 @@ class SimpleReActAgent:
                     else:
                         final_answer = UNVERIFIED_FACTS_ANSWER
                         observation = "Ответ содержал неподтверждённые данные."
+                    tool_result = "success"
                 else:
                     missing_fields = [
                         label
@@ -699,12 +707,19 @@ class SimpleReActAgent:
                         observation = await result
                     else:
                         observation = result
+                    tool_result = "success"
             except BookingServiceError:
                 raise
             except (KeyError, TypeError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
                 # Ошибка инструмента становится наблюдением, а не роняет граф
                 thought = ""
                 observation = f"Инструмент не выполнен: {exc}"
+            finally:
+                observe_agent_tool(
+                    name,
+                    tool_result,
+                    perf_counter() - tool_started,
+                )
 
             # trace нужен для объяснения и диагностики поведения агента
             trace.append(
@@ -786,13 +801,47 @@ class SimpleReActAgent:
         return "Агент не вернул ответ."
 
     # TOOLS
+    async def _booking_request(
+        self,
+        method: str,
+        path: str,
+        operation: str,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        started = perf_counter()
+        status = "connection_error"
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.request(
+                    method,
+                    f"{self._booking_service_url}{path}",
+                    **kwargs,
+                )
+                status = str(response.status_code)
+                response.raise_for_status()
+                return response
+        except httpx.TimeoutException:
+            status = "timeout"
+            raise
+        except httpx.HTTPStatusError as error:
+            status = str(error.response.status_code)
+            raise
+        finally:
+            observe_booking_service_request(
+                operation,
+                status,
+                perf_counter() - started,
+            )
+
     async def _airport_list(self) -> list[dict[str, str]]:
         """Отправляет пустой запрос и получает полный список аэропортов."""
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.get(f"{self._booking_service_url}/airports")
-                response.raise_for_status()
-                return response.json()
+            response = await self._booking_request(
+                "GET",
+                "/airports",
+                "list_airports",
+            )
+            return response.json()
         except httpx.HTTPError as e:
             raise booking_service_error("получение списка аэропортов", e) from e
 
@@ -833,13 +882,13 @@ class SimpleReActAgent:
             params["direct_only"] = effective_direct
 
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.get(
-                    f"{self._booking_service_url}/flights",
-                    params=params,
-                )
-                response.raise_for_status()
-                flights = response.json()
+            response = await self._booking_request(
+                "GET",
+                "/flights",
+                "search_flights",
+                params=params,
+            )
+            flights = response.json()
         except httpx.HTTPError as e:
             raise booking_service_error("поиск рейсов", e) from e
 
@@ -875,13 +924,13 @@ class SimpleReActAgent:
             fallback_params["direct_only"] = False
 
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.get(
-                    f"{self._booking_service_url}/flights",
-                    params=fallback_params,
-                )
-                response.raise_for_status()
-                fallback_flights = response.json()
+            response = await self._booking_request(
+                "GET",
+                "/flights",
+                "search_flights_fallback",
+                params=fallback_params,
+            )
+            fallback_flights = response.json()
         except httpx.HTTPError as e:
             raise booking_service_error(
                 "повторный поиск рейсов без сохранённых предпочтений",
@@ -942,25 +991,25 @@ class SimpleReActAgent:
             "flight_id": flight_id,
         }
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.post(
-                    f"{self._booking_service_url}/bookings",
-                    json=payload,
-                )
-                response.raise_for_status()
-                return response.json()
+            response = await self._booking_request(
+                "POST",
+                "/bookings",
+                "create_booking",
+                json=payload,
+            )
+            return response.json()
         except httpx.HTTPError as e:
             raise booking_service_error("создание бронирования", e) from e
 
     async def _user_bookings(self, user_id: str) -> list[dict[str, Any]]:
         """Получает список бронирований указанного пользователя."""
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.get(
-                    f"{self._booking_service_url}/users/{user_id}/bookings",
-                )
-                response.raise_for_status()
-                return response.json()
+            response = await self._booking_request(
+                "GET",
+                f"/users/{user_id}/bookings",
+                "list_bookings",
+            )
+            return response.json()
         except httpx.HTTPError as e:
             raise booking_service_error("получение списка бронирований", e) from e
 
@@ -975,15 +1024,15 @@ class SimpleReActAgent:
             raise ValueError(f"Бронирование {booking_id} не найдено среди бронирований пользователя.")
 
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.delete(
-                    f"{self._booking_service_url}/bookings/{booking_id}",
-                    params={"user_id": user_id},
-                )
-                response.raise_for_status()
-                if response.status_code == 204 or not response.content:
-                    return f"Бронирование {booking_id} успешно отменено."
-                return response.json()
+            response = await self._booking_request(
+                "DELETE",
+                f"/bookings/{booking_id}",
+                "cancel_booking",
+                params={"user_id": user_id},
+            )
+            if response.status_code == 204 or not response.content:
+                return f"Бронирование {booking_id} успешно отменено."
+            return response.json()
         except httpx.HTTPError as e:
             raise booking_service_error("отмена бронирования", e) from e
         

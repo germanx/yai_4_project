@@ -71,6 +71,14 @@ def test_rate_limit_rejects_requests_after_tenth(
             "detail": "Превышен лимит запросов. Повторите попытку через 60 секунд.",
         }
 
+    metrics = client.get("/metrics").text
+    rate_limit_metric = next(
+        line
+        for line in metrics.splitlines()
+        if line.startswith('ai_rate_limit_rejections_total{endpoint="/chat"} ')
+    )
+    assert float(rate_limit_metric.rsplit(" ", 1)[1]) >= 5
+
 
 def test_burst_is_isolated_by_ip(agent_chat_service_stub) -> None:
     requests_by_ip = {
