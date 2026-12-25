@@ -175,10 +175,12 @@ def test_lists_airports_and_selects_code_by_city(
     assert metrics_response.status_code == 200
     assert "http_requests_total" in metrics_text
     assert 'ai_agent_tool_calls_total{result="success",tool="airport_list"}' in metrics_text
+    assert 'agent_tool_calls_total{tool="airport_list"}' in metrics_text
     assert (
         'ai_booking_service_requests_total{operation="list_airports",status="200"}'
         in metrics_text
     )
+    assert 'ai_request_latency_seconds_bucket{endpoint="/chat"' in metrics_text
     assert 'ai_request_max_latency_seconds{endpoint="/chat"}' in metrics_text
 
 
@@ -348,6 +350,74 @@ def test_searches_and_books_a_flight(
     assert len(bookings) == 1
     assert bookings[0]["flight_id"] == "SU-100"
     assert bookings[0]["status"] == "confirmed"
+
+
+def test_chat_rejects_duplicate_active_booking(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    user_id = "user-duplicate"
+    with TestClient(booking_app) as booking_client:
+        first_booking = booking_client.post(
+            "/bookings",
+            json={"user_id": user_id, "flight_id": "SU-100"},
+        )
+        assert first_booking.status_code == 201
+
+    llm = ScriptedLLM(
+        [
+            (
+                "create_booking",
+                {"thought": "Забронировать выбранный рейс.", "flight_id": "SU-100"},
+            )
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": user_id,
+            "session_id": "session-duplicate",
+            "message": "Забронируй рейс SU-100.",
+        },
+    )
+
+    assert response.status_code == 409
+    assert "уже есть активное бронирование" in response.json()["detail"]
+    with TestClient(booking_app) as booking_client:
+        bookings = booking_client.get(f"/users/{user_id}/bookings").json()
+    assert len(bookings) == 1
+
+
+def test_booking_service_rejects_concurrent_duplicate_requests() -> None:
+    booking_app = create_booking_app()
+    user_id = "user-concurrent-duplicate"
+
+    async def create_duplicate_requests() -> tuple[list[int], int]:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=booking_app),
+            base_url="http://booking-service",
+        ) as booking_client:
+            responses = await asyncio.gather(
+                booking_client.post(
+                    "/bookings",
+                    json={"user_id": user_id, "flight_id": "SU-100"},
+                ),
+                booking_client.post(
+                    "/bookings",
+                    json={"user_id": user_id, "flight_id": "SU-100"},
+                ),
+            )
+            bookings = await booking_client.get(
+                f"/users/{user_id}/bookings"
+            )
+        return [response.status_code for response in responses], len(bookings.json())
+
+    statuses, booking_count = asyncio.run(create_duplicate_requests())
+
+    assert sorted(statuses) == [201, 409]
+    assert booking_count == 1
 
 
 @pytest.mark.parametrize(
@@ -926,6 +996,8 @@ def test_reports_booking_service_error_without_real_llm(
         "detail": "Сервис бронирований временно недоступен (HTTP 503)."
     }
     assert len(llm.messages_seen) == 1
+    metrics_text = client.get("/metrics").text
+    assert 'booking_service_errors_total{error_type="http_5xx"}' in metrics_text
 
 
 @pytest.mark.parametrize(

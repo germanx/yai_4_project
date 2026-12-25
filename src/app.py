@@ -345,6 +345,7 @@ async def chat_stream(
 
         try:
             stream = await llm_client.create_chat_completion(
+                metric_endpoint="/chat/stream",
                 model=payload.model or settings.default_model,
                 messages=[
                     message.model_dump() for message in payload.messages
@@ -361,6 +362,7 @@ async def chat_stream(
                     observe_llm_tokens(
                         payload.model or settings.default_model,
                         total_tokens,
+                        "/chat/stream",
                     )
 
                 if not chunk.choices:
@@ -516,6 +518,7 @@ async def chat(
     try:
         started_at = time.perf_counter()
         response = await llm_client.create_chat_completion(
+            metric_endpoint="/llm/chat",
             model=requested_model,
             messages=[message.model_dump() for message in payload.messages],
             temperature=payload.temperature,

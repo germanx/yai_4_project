@@ -122,6 +122,7 @@ class BatchProcessor:
     ) -> None:
         try:
             response = await self.client.create_chat_completion(
+                metric_endpoint="/chat/batch",
                 model=model,
                 messages=self._build_batch_messages(batch),
                 temperature=temperature,

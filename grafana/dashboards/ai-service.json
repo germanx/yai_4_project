@@ -10,12 +10,25 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Запросы в секунду по HTTP-маршрутам и запросы в секунду, отклонённые ограничителем частоты.",
+      "description": "Запросы в секунду по HTTP-маршрутам, скорость отклонений ограничителем и число отклонённых запросов за выбранный период.",
       "fieldConfig": {
         "defaults": {
           "unit": "reqps"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "C"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 9,
@@ -26,7 +39,10 @@
       "id": 1,
       "options": {
         "legend": {
-          "displayMode": "list",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "table",
           "placement": "bottom",
           "showLegend": true
         },
@@ -57,6 +73,18 @@
           "legendFormat": "Отклонены лимитом {{endpoint}}",
           "range": true,
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (endpoint) (increase(ai_rate_limit_rejections_total[$__range]))",
+          "legendFormat": "Отклонено за период {{endpoint}}",
+          "instant": true,
+          "range": false,
+          "refId": "C"
         }
       ],
       "title": "Нагрузка и отклонения по лимиту",
@@ -67,7 +95,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Время ответа по маршрутам: медиана, p95, p99 и самый долгий запрос с момента запуска процесса. Максимум — process-lifetime gauge.",
+      "description": "Время ответа по маршрутам: p95 — значение, не превышенное 95% запросов; также показаны медиана, p99 и самый долгий запрос с момента запуска процесса.",
       "fieldConfig": {
         "defaults": {
           "unit": "s"
@@ -146,12 +174,25 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Доля HTTP-ошибок 4xx/5xx по маршрутам и доля ошибок внутренних запросов к booking-service с разбивкой по операции и статусу (HTTP-код, таймаут или ошибка соединения).",
+      "description": "Доля HTTP-ошибок 4xx/5xx по маршрутам и количество ошибок booking-service за выбранный период по типу (HTTP-класс, таймаут или ошибка соединения).",
       "fieldConfig": {
         "defaults": {
           "unit": "percent"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "C"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 9,
@@ -162,7 +203,10 @@
       "id": 3,
       "options": {
         "legend": {
-          "displayMode": "list",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "table",
           "placement": "bottom",
           "showLegend": true
         },
@@ -178,7 +222,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "100 * sum by (handler) (rate(http_requests_total{status=\"4xx\"}[$__rate_interval])) / clamp_min(sum by (handler) (rate(http_requests_total[$__rate_interval])), 1e-9)",
+          "expr": "100 * sum by (handler) (rate(http_requests_total{handler!=\"/metrics\",status=\"4xx\"}[$__rate_interval])) / clamp_min(sum by (handler) (rate(http_requests_total{handler!=\"/metrics\"}[$__rate_interval])), 1e-9)",
           "legendFormat": "Клиентские 4xx {{handler}}",
           "range": true,
           "refId": "A"
@@ -189,7 +233,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "100 * sum by (handler) (rate(http_requests_total{status=\"5xx\"}[$__rate_interval])) / clamp_min(sum by (handler) (rate(http_requests_total[$__rate_interval])), 1e-9)",
+          "expr": "100 * sum by (handler) (rate(http_requests_total{handler!=\"/metrics\",status=\"5xx\"}[$__rate_interval])) / clamp_min(sum by (handler) (rate(http_requests_total{handler!=\"/metrics\"}[$__rate_interval])), 1e-9)",
           "legendFormat": "Серверные 5xx {{handler}}",
           "range": true,
           "refId": "B"
@@ -200,9 +244,10 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "100 * sum by (operation, status) (rate(ai_booking_service_requests_total{status=~\"4..|5..|timeout|connection_error\"}[$__rate_interval])) / on (operation) group_left sum by (operation) (rate(ai_booking_service_requests_total[$__rate_interval]))",
-          "legendFormat": "Бронирования {{operation}} / статус {{status}}",
-          "range": true,
+          "expr": "sum by (error_type) (increase(booking_service_errors_total[$__range]))",
+          "legendFormat": "Ошибки booking-service: {{error_type}}",
+          "instant": true,
+          "range": false,
           "refId": "C"
         }
       ],

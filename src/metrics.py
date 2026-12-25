@@ -1,6 +1,5 @@
 from collections.abc import Callable
 from threading import Lock
-from time import perf_counter
 
 from prometheus_client import Counter, Gauge, Histogram
 from prometheus_fastapi_instrumentator.metrics import Info
@@ -59,6 +58,16 @@ BOOKING_SERVICE_LATENCY = Histogram(
     "Internal booking service request duration in seconds",
     labelnames=("operation",),
 )
+AGENT_TOOL_CALLS_REQUIRED = Counter(
+    "agent_tool_calls_total",
+    "Agent tool calls grouped by tool",
+    labelnames=("tool",),
+)
+BOOKING_SERVICE_ERRORS = Counter(
+    "booking_service_errors_total",
+    "Booking service errors grouped by error type",
+    labelnames=("error_type",),
+)
 
 
 def observe_llm_request(model: str, result: str, duration: float) -> None:
@@ -66,12 +75,18 @@ def observe_llm_request(model: str, result: str, duration: float) -> None:
     LLM_REQUEST_LATENCY.labels(model=model).observe(duration)
 
 
-def observe_llm_tokens(model: str, total_tokens: int) -> None:
+def observe_llm_tokens(
+    model: str,
+    total_tokens: int,
+    endpoint: str = "unknown",
+) -> None:
     if total_tokens > 0:
+        TOKEN_USAGE.labels(model=model, endpoint=endpoint).inc(total_tokens)
         LLM_TOKEN_USAGE.labels(model=model).inc(total_tokens)
 
 
 def observe_agent_tool(tool: str, result: str, duration: float) -> None:
+    AGENT_TOOL_CALLS_REQUIRED.labels(tool=tool).inc()
     AGENT_TOOL_CALLS.labels(tool=tool, result=result).inc()
     AGENT_TOOL_LATENCY.labels(tool=tool).observe(duration)
 
@@ -88,6 +103,10 @@ def observe_booking_service_request(
     BOOKING_SERVICE_LATENCY.labels(operation=operation).observe(duration)
 
 
+def observe_booking_service_error(error_type: str) -> None:
+    BOOKING_SERVICE_ERRORS.labels(error_type=error_type).inc()
+
+
 def observe_ai_metrics() -> Callable[[Info], None]:
     def instrumentation(info: Info) -> None:
         endpoint = info.modified_handler
@@ -100,21 +119,5 @@ def observe_ai_metrics() -> Callable[[Info], None]:
             )
             _request_max_latency_by_endpoint[endpoint] = max_duration
             REQUEST_MAX_LATENCY.labels(endpoint=endpoint).set(max_duration)
-
-        model = getattr(info.request.state, "model", None)
-        total_tokens = getattr(
-            info.request.state,
-            "total_tokens",
-            None,
-        )
-
-        data_is_unavailable = model is None or total_tokens is None
-        if data_is_unavailable:
-            return
-
-        TOKEN_USAGE.labels(
-            model=model,
-            endpoint=endpoint,
-        ).inc(total_tokens)
 
     return instrumentation

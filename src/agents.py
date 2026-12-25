@@ -14,6 +14,7 @@ import httpx
 from src.llm_client import LLMClient
 from src.metrics import (
     observe_agent_tool,
+    observe_booking_service_error,
     observe_booking_service_request,
 )
 from src.settings import Settings
@@ -629,6 +630,7 @@ class SimpleReActAgent:
     async def _call_model(self, state: AgentState) -> dict[str, Any]:
         # required заставляет модель выбирать действие или служебный finish
         response = await self._llm_client.create_chat_completion(
+            metric_endpoint="/chat",
             model=self._model,
             messages=state["messages"],
             tools=TOOLS,
@@ -832,6 +834,18 @@ class SimpleReActAgent:
                 status,
                 perf_counter() - started,
             )
+            if status == "timeout":
+                error_type = "timeout"
+            elif status == "connection_error":
+                error_type = "connection_error"
+            elif status.startswith("4"):
+                error_type = "http_4xx"
+            elif status.startswith("5"):
+                error_type = "http_5xx"
+            else:
+                error_type = None
+            if error_type is not None:
+                observe_booking_service_error(error_type)
 
     async def _airport_list(self) -> list[dict[str, str]]:
         """Отправляет пустой запрос и получает полный список аэропортов."""

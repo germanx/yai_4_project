@@ -21,7 +21,12 @@ class LLMClient:
     async def close(self) -> None:
         await self._client.close()
 
-    async def create_chat_completion(self, **kwargs: Any) -> Any:
+    async def create_chat_completion(
+        self,
+        *,
+        metric_endpoint: str = "unknown",
+        **kwargs: Any,
+    ) -> Any:
         model = str(kwargs.get("model", "unknown"))
         started = perf_counter()
         try:
@@ -35,5 +40,5 @@ class LLMClient:
         usage = getattr(response, "usage", None)
         total_tokens = getattr(usage, "total_tokens", None)
         if isinstance(total_tokens, int):
-            observe_llm_tokens(model, total_tokens)
+            observe_llm_tokens(model, total_tokens, metric_endpoint)
         return response

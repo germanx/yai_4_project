@@ -53,6 +53,7 @@ def test_llm_client_limits_concurrent_model_requests(
                 client.create_chat_completion(
                     request=index,
                     model="test-model",
+                    metric_endpoint="/test",
                 )
             )
             for index in range(3)
@@ -71,3 +72,7 @@ def test_llm_client_limits_concurrent_model_requests(
     metrics_text = generate_latest(REGISTRY).decode()
     assert 'ai_llm_requests_total{model="test-model",result="success"} 3.0' in metrics_text
     assert 'ai_llm_token_usage_total{model="test-model"} 15.0' in metrics_text
+    assert (
+        'llm_token_usage_total{endpoint="/test",model="test-model"} 15.0'
+        in metrics_text
+    )
