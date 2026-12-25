@@ -100,7 +100,11 @@ SYSTEM_PROMPT = (
     "пользователем или получены из результатов предыдущих инструментов. Ничего не додумывай. "
     "Если данных не хватает, не вызывай инструмент: заверши ход через finish и задай "
     "пользователю конкретный уточняющий вопрос. "
-    "Если переданы сохранённые предпочтения пользователя, обязательно применяй их при поиске рейсов. "
+    "При поиске рейсов текущие явные условия пользователя важнее сохранённых предпочтений. "
+    "Сначала ищи рейсы, которые соответствуют маршруту, дате и применимым предпочтениям. "
+    "Если таких рейсов нет, проверь доступные варианты, ослабив только сохранённые "
+    "предпочтения, и явно поясни для каждого неподходящего варианта, чему он не соответствует. "
+    "Не утверждай, что рейсов по маршруту нет, пока не выполнил такой повторный поиск. "
     "Коды аэропортов вылета и прилёта можно найти по коду рейса. "
     "После успешного вызова create_booking ОБЯЗАТЕЛЬНО укажи в итоговом ответе (поле answer инструмента finish) "
     "идентификатор созданного бронирования (booking_id), полученный из ответа инструмента. "
@@ -147,9 +151,8 @@ TOOLS = [
             "name": "flight_list",
             "description": (
                 "Получает список рейсов. Нужно передать коды аэропортов вылета и прилёта, а также дату вылета. "
-                "Возвращает список словарей (list[dict]) со структурой: "
-                "[{'flight_id': str, 'origin': str, 'destination': str, 'departure_at': str, "
-                "'arrival_at': str, 'direct': bool, 'price': number, 'currency': str, 'seats_available': int}]."
+                "Возвращает объект с массивом flights (данные рейсов) и warnings (предупреждения, "
+                "если не нашлось вариантов, соответствующих всем предпочтениям)."
             ),
             "parameters": {
                 "type": "object",
@@ -288,6 +291,56 @@ UNVERIFIED_FACTS_ANSWER = (
     "Пожалуйста, повторите запрос."
 )
 
+
+def include_fallback_flights(
+    answer: str,
+    trace: list["AgentStep"],
+) -> str:
+    search_result = next(
+        (
+            step.observation
+            for step in reversed(trace)
+            if step.action == "flight_list"
+            and isinstance(step.observation, dict)
+            and step.observation.get("warnings")
+        ),
+        None,
+    )
+    if not isinstance(search_result, dict):
+        return answer
+
+    flights = search_result.get("flights", [])
+    warnings = search_result.get("warnings", [])
+    lines = ["Доступные варианты по данным сервиса бронирований:"]
+    for flight in flights:
+        if not isinstance(flight, dict):
+            continue
+        flight_id = flight.get("flight_id", "Рейс")
+        route = f"{flight.get('origin', '?')} → {flight.get('destination', '?')}"
+        departure = flight.get("departure_at", "время не указано")
+        price = flight.get("price")
+        currency = flight.get("currency", "")
+        direct = "прямой" if flight.get("direct") else "с пересадкой"
+        price_description = (
+            f", цена {price} {currency}" if price is not None else ""
+        )
+        lines.append(
+            f"- {flight_id}: {route}, вылет {departure}, "
+            f"{direct}{price_description}."
+        )
+
+    if warnings:
+        lines.append("Предупреждения о предпочтениях:")
+        for warning in warnings:
+            if isinstance(warning, dict):
+                lines.append(
+                    f"- {warning.get('flight_id', 'Рейс')}: "
+                    f"{warning.get('message', 'не соответствует сохранённым предпочтениям')}."
+                )
+
+    return f"{answer}\n\n" + "\n".join(lines)
+
+
 AIRPORT_CODE_PATTERN = re.compile(r"\b([A-Za-z]{3})\b")
 FLIGHT_ID_PATTERN = re.compile(r"\b([A-Z0-9]{1,3}-\d+)\b", re.IGNORECASE)
 BOOKING_ID_PATTERN = re.compile(r"\b(booking-\d+)\b", re.IGNORECASE)
@@ -367,6 +420,9 @@ def answer_is_grounded(answer: str, trace: list[AgentStep]) -> bool:
             and isinstance(currency, str)
         ):
             prices.add((int(price), currency.upper()))
+        for nested_value in value.values():
+            if isinstance(nested_value, (dict, list)):
+                collect(nested_value)
 
     for step in trace:
         collect(step.observation)
@@ -463,6 +519,7 @@ class AgentState(TypedDict):
     final_answer: str | None
     user_id: str
     preferences: dict[str, Any]
+    search_overrides: dict[str, Any]
 
 
 class SimpleReActAgent:
@@ -526,6 +583,7 @@ class SimpleReActAgent:
         user_id: str,
         history: list[dict[str, Any]] | None = None,
         preferences: dict[str, Any] | None = None,
+        search_overrides: dict[str, Any] | None = None,
     ) -> AgentResult:
         """Выполняет ход и возвращает обновлённую историю."""
         # копия защищает переданный список от изменения внутри агента
@@ -547,6 +605,7 @@ class SimpleReActAgent:
                 "max_steps": self._max_steps,
                 "user_id": user_id,
                 "preferences": preferences or {},
+                "search_overrides": search_overrides or {},
                 "final_answer": None,
             }
         )
@@ -605,7 +664,10 @@ class SimpleReActAgent:
                         candidate_answer,
                         state["trace"] + trace,
                     ):
-                        final_answer = candidate_answer
+                        final_answer = include_fallback_flights(
+                            candidate_answer,
+                            state["trace"] + trace,
+                        )
                         observation = "Итоговый ответ принят."
                     else:
                         final_answer = UNVERIFIED_FACTS_ANSWER
@@ -627,27 +689,15 @@ class SimpleReActAgent:
                     # Остальные имена разрешаются через реестр экземпляра
                     if name in {"create_booking", "user_bookings", "cancel_booking"}:
                         arguments["user_id"] = state["user_id"]
-                    if name == "flight_list" and state["preferences"].get(
-                        "direct_only"
-                    ):
-                        arguments["direct_only"] = True
+                    if name == "flight_list":
+                        arguments["_preferences"] = state["preferences"]
+                        arguments["_search_overrides"] = state["search_overrides"]
 
                     function = self._tool_functions[name]
                     result = function(**arguments)
                     if inspect.isawaitable(result):
                         observation = await result
                     else:
-                        observation = result
-                    max_budget = state["preferences"].get("max_budget")
-                    if name == "flight_list" and isinstance(result, list):
-                        if isinstance(max_budget, (int, float)):
-                            result = [
-                                flight
-                                for flight in result
-                                if isinstance(flight, dict)
-                                and isinstance(flight.get("price"), (int, float))
-                                and flight["price"] <= max_budget
-                            ]
                         observation = result
             except BookingServiceError:
                 raise
@@ -752,8 +802,26 @@ class SimpleReActAgent:
         destination: str | None = None,
         departure_date: str | None = None,
         direct_only: bool | None = None,
-    ) -> list[dict[str, Any]]:
+        _preferences: dict[str, Any] | None = None,
+        _search_overrides: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Получает список доступных рейсов."""
+        preferences = _preferences or {}
+        overrides = _search_overrides or {}
+        preferred_direct = preferences.get("direct_only")
+        preferred_budget = preferences.get("max_budget")
+
+        if "direct_only" in overrides:
+            effective_direct = overrides["direct_only"]
+        elif overrides.get("connections_only"):
+            effective_direct = False
+        elif preferred_direct is True:
+            effective_direct = True
+        else:
+            effective_direct = direct_only
+
+        effective_budget = overrides.get("max_budget", preferred_budget)
+
         params: dict[str, Any] = {}
         if origin:
             params["origin"] = origin
@@ -761,8 +829,8 @@ class SimpleReActAgent:
             params["destination"] = destination
         if departure_date:
             params["departure_date"] = departure_date
-        if direct_only is not None:
-            params["direct_only"] = direct_only
+        if effective_direct is not None:
+            params["direct_only"] = effective_direct
 
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
@@ -771,10 +839,98 @@ class SimpleReActAgent:
                     params=params,
                 )
                 response.raise_for_status()
-                return response.json()
+                flights = response.json()
         except httpx.HTTPError as e:
             raise booking_service_error("поиск рейсов", e) from e
 
+        def matches_current_constraints(flight: dict[str, Any]) -> bool:
+            if overrides.get("connections_only") and flight.get("direct"):
+                return False
+            if isinstance(effective_budget, (int, float)):
+                price = flight.get("price")
+                if not isinstance(price, (int, float)) or price > effective_budget:
+                    return False
+            return True
+
+        matching_flights = [
+            flight for flight in flights if matches_current_constraints(flight)
+        ]
+        if matching_flights:
+            return {"flights": matching_flights, "warnings": []}
+
+        relax_saved_direct = (
+            preferred_direct is True
+            and "direct_only" not in overrides
+            and not overrides.get("connections_only")
+        )
+        relax_saved_budget = (
+            isinstance(preferred_budget, (int, float))
+            and "max_budget" not in overrides
+        )
+        if not (relax_saved_direct or relax_saved_budget):
+            return {"flights": [], "warnings": []}
+
+        fallback_params = dict(params)
+        if relax_saved_direct:
+            fallback_params["direct_only"] = False
+
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(
+                    f"{self._booking_service_url}/flights",
+                    params=fallback_params,
+                )
+                response.raise_for_status()
+                fallback_flights = response.json()
+        except httpx.HTTPError as e:
+            raise booking_service_error(
+                "повторный поиск рейсов без сохранённых предпочтений",
+                e,
+            ) from e
+
+        warnings: list[dict[str, str]] = []
+        for flight in fallback_flights:
+            if overrides.get("connections_only") and flight.get("direct"):
+                continue
+            if (
+                "direct_only" in overrides
+                and overrides["direct_only"]
+                and not flight.get("direct")
+            ):
+                continue
+            if "max_budget" in overrides:
+                price = flight.get("price")
+                if not isinstance(price, (int, float)) or price > overrides["max_budget"]:
+                    continue
+
+            reasons: list[str] = []
+            if (
+                relax_saved_direct
+                and not flight.get("direct")
+            ):
+                reasons.append("включает пересадку, хотя пользователь предпочитает прямые рейсы")
+            price = flight.get("price")
+            if (
+                relax_saved_budget
+                and isinstance(price, (int, float))
+                and price > preferred_budget
+            ):
+                reasons.append(
+                    f"цена {price} {flight.get('currency', '')} превышает "
+                    f"бюджет {preferred_budget} {flight.get('currency', '')}".strip()
+                )
+            if reasons:
+                warnings.append(
+                    {
+                        "flight_id": str(flight.get("flight_id", "")),
+                        "message": "; ".join(reasons),
+                    }
+                )
+
+        return {
+            "flights": fallback_flights,
+            "warnings": warnings,
+        }
     async def _create_booking(
         self,
         user_id: str,

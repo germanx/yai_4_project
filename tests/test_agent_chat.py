@@ -558,7 +558,7 @@ def test_applies_saved_flight_preferences_in_new_session(
     def finish_with_flight_count(
         messages: list[dict[str, Any]],
     ) -> tuple[str, dict[str, Any]]:
-        flights = json.loads(messages[-1]["content"])
+        flights = json.loads(messages[-1]["content"])["flights"]
         return finish(f"Найдено рейсов: {len(flights)}")
 
     llm = ScriptedLLM(
@@ -595,13 +595,174 @@ def test_applies_saved_flight_preferences_in_new_session(
             "message": "Найди рейсы из SVO в KZN на 2026-10-10.",
         },
     )
-    flights = json.loads(llm.messages_seen[2][-1]["content"])
+    flights = json.loads(llm.messages_seen[2][-1]["content"])["flights"]
 
     assert saved.status_code == searched.status_code == 200
     assert searched.json()["answer"] == f"Найдено рейсов: {len(flights)}"
     assert flights
     assert all(flight["direct"] for flight in flights)
     assert all(flight["price"] <= 8000 for flight in flights)
+
+
+def test_updates_saved_preferences_when_user_changes_them(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    llm = ScriptedLLM(
+        [
+            finish("Предпочтения сохранены."),
+            finish("Предпочтения обновлены."),
+            finish("Буду учитывать обновлённые предпочтения."),
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+    messages = [
+        (
+            "session-preference-initial",
+            "Предпочитаю только прямые рейсы с бюджетом до 8000 рублей.",
+        ),
+        (
+            "session-preference-update",
+            "Теперь предпочитаю рейсы с пересадкой, бюджет до 9000 рублей.",
+        ),
+        ("session-preference-next", "Подбери рейс."),
+    ]
+
+    responses = [
+        client.post(
+            "/chat",
+            json={
+                "user_id": "user-preference-update",
+                "session_id": session_id,
+                "message": message,
+            },
+        )
+        for session_id, message in messages
+    ]
+
+    assert all(response.status_code == 200 for response in responses)
+    latest_context = llm.messages_seen[2][-1]["content"]
+    assert '"direct_only": false' in latest_context
+    assert '"max_budget": 9000' in latest_context
+
+
+def test_falls_back_to_route_flights_and_warns_when_preferences_do_not_match(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    def finish_with_warning_summary(
+        messages: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any]]:
+        result = json.loads(messages[-1]["content"])
+        flights = result["flights"]
+        warnings = result["warnings"]
+        assert flights
+        assert warnings
+        return finish(
+            f"Найдено {len(flights)} рейсов, "
+            f"предупреждений о несоответствии предпочтениям: {len(warnings)}."
+        )
+
+    llm = ScriptedLLM(
+        [
+            finish("Сохраню предпочтения."),
+            (
+                "flight_list",
+                {
+                    "thought": "Сначала найти соответствующие предпочтениям рейсы.",
+                    "origin": "SVO",
+                    "destination": "KZN",
+                    "departure_date": "2026-10-10",
+                    "direct_only": False,
+                },
+            ),
+            finish_with_warning_summary,
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    saved = client.post(
+        "/chat",
+        json={
+            "user_id": "user-no-match",
+            "session_id": "session-no-match-save",
+            "message": (
+                "Предпочитаю только прямые рейсы с бюджетом до 5000 рублей."
+            ),
+        },
+    )
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-no-match",
+            "session_id": "session-no-match-search",
+            "message": "Найди рейсы из SVO в KZN на 2026-10-10.",
+        },
+    )
+    result = json.loads(llm.messages_seen[2][-1]["content"])
+
+    assert saved.status_code == response.status_code == 200
+    assert len(result["flights"]) > 0
+    assert len(result["warnings"]) > 0
+    assert all(
+        warning["flight_id"] in {
+            flight["flight_id"] for flight in result["flights"]
+        }
+        for warning in result["warnings"]
+    )
+    warning_messages = [warning["message"] for warning in result["warnings"]]
+    assert any("превышает бюджет" in message for message in warning_messages)
+    assert any("включает пересадку" in message for message in warning_messages)
+    assert "Найдено" in response.json()["answer"]
+    assert "Доступные варианты по данным сервиса бронирований:" in response.json()["answer"]
+    assert "Предупреждения о предпочтениях:" in response.json()["answer"]
+
+
+def test_current_connection_request_overrides_saved_direct_preference(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    llm = ScriptedLLM(
+        [
+            finish("Сохраню предпочтение прямых рейсов."),
+            (
+                "flight_list",
+                {
+                    "thought": "Найти рейсы с пересадкой по явному запросу.",
+                    "origin": "SVO",
+                    "destination": "KZN",
+                    "departure_date": "2026-10-10",
+                    "direct_only": True,
+                },
+            ),
+            finish("Нашёл рейсы с пересадкой."),
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    saved = client.post(
+        "/chat",
+        json={
+            "user_id": "user-override",
+            "session_id": "session-override-save",
+            "message": "Предпочитаю только прямые рейсы.",
+        },
+    )
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-override",
+            "session_id": "session-override-search",
+            "message": (
+                "Найди рейсы из SVO в KZN на 2026-10-10 с пересадкой."
+            ),
+        },
+    )
+    result = json.loads(llm.messages_seen[2][-1]["content"])
+
+    assert saved.status_code == response.status_code == 200
+    assert result["flights"]
+    assert all(not flight["direct"] for flight in result["flights"])
 
 
 def test_isolates_users_and_sessions() -> None:

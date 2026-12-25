@@ -56,10 +56,34 @@ logger = logging.getLogger(__name__)
 request_logger = structlog.get_logger("http")
 
 MAX_BUDGET_PATTERN = re.compile(
-    r"(?:бюджет(?:\s+(?:до|не\s+более))?|не\s+дороже)"
+    r"(?:бюджет(?:а|ом|е)?(?:\s+(?:до|не\s+более))?|не\s+дороже)"
     r"\s*[:\-]?\s*(\d[\d \u00a0]*)",
     re.IGNORECASE,
 )
+
+
+def extract_search_overrides(message: str) -> dict[str, Any]:
+    normalized_message = message.casefold()
+    overrides: dict[str, Any] = {}
+
+    if (
+        re.search(r"\bтолько\s+прям\w*", normalized_message)
+        or re.search(r"\bбез\s+пересад\w*", normalized_message)
+        or re.search(r"\bпрямой\s+рейс", normalized_message)
+    ):
+        overrides["direct_only"] = True
+    elif re.search(
+        r"\b(?:с\s+пересадк\w*|непрям\w*\s+рейс)",
+        normalized_message,
+    ):
+        overrides["connections_only"] = True
+
+    budget_match = MAX_BUDGET_PATTERN.search(normalized_message)
+    if budget_match:
+        overrides["max_budget"] = int(
+            re.sub(r"\D", "", budget_match.group(1))
+        )
+    return overrides
 
 
 def update_user_preferences(
@@ -68,17 +92,17 @@ def update_user_preferences(
 ) -> None:
     normalized_message = message.casefold()
 
-    if (
-        re.search(r"\bтолько\s+прям\w*", normalized_message)
-        or re.search(r"\bбез\s+пересад\w*", normalized_message)
-        or re.search(r"\bпредпочитаю\s+прям\w*", normalized_message)
-    ):
-        preferences["direct_only"] = True
-    elif (
-        re.search(r"\bможно\s+(?:с\s+)?пересад\w*", normalized_message)
-        or re.search(r"\bне\s+только\s+прям\w*", normalized_message)
-    ):
-        preferences["direct_only"] = False
+    preference_statement = re.search(
+        r"\b(?:предпочитаю|предпочитаем|мне\s+нравятся)\b"
+        r"(?P<preference>[^.!?\n]*)",
+        normalized_message,
+    )
+    if preference_statement:
+        preference = preference_statement.group("preference")
+        if re.search(r"\bпрям\w*|без\s+пересад\w*", preference):
+            preferences["direct_only"] = True
+        elif re.search(r"\bс\s+пересадк\w*|непрям\w*", preference):
+            preferences["direct_only"] = False
 
     budget_match = MAX_BUDGET_PATTERN.search(normalized_message)
     if budget_match:
@@ -115,6 +139,7 @@ class AgentChatService:
             history = self._histories.get(session_key)
             preferences = self._preferences.setdefault(user_id, {})
             update_user_preferences(preferences, message)
+            search_overrides = extract_search_overrides(message)
             user_message = f"[user_id: {user_id}] {message}"
             if preferences:
                 preference_context = json.dumps(
@@ -132,6 +157,7 @@ class AgentChatService:
                 user_id=user_id,
                 history=history,
                 preferences=dict(preferences),
+                search_overrides=search_overrides,
             )
             self._histories[session_key] = result.messages
 
