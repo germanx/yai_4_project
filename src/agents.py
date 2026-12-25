@@ -15,6 +15,8 @@ from src.settings import Settings
 # Системный промпт задаёт протокол ReAct для каждого шага графа
 # thought хранит явное рассуждение, а finish завершает цикл
 SYSTEM_PROMPT = (
+    "ОБЯЗАТЕЛЬНО ОТВЕЧАЙ ТОЛЬКО НА РУССКОМ ЯЗЫКЕ. "
+    "Использование китайского, английского или любых других языков в ответе строго запрещено. "
     "Ты — простой ReAct-агент. Решай задачу с помощью доступных "
     "инструментов. Перед каждым действием кратко заполняй поле "
     "thought: что уже известно и что нужно сделать дальше. "
@@ -26,7 +28,7 @@ SYSTEM_PROMPT = (
     "(коды аэропортов, названия, города, номера рейсов, цены, booking_id) — никогда не пиши в answer "
     "свои рассуждения или фразы вроде «список получен, можно вывести»."
     "Вызывай ровно один инструмент за шаг. "
-    "Отвечай на вопросы по-русски."
+    "ПОМНИ: ВЕСЬ ОТВЕТ В ПОЛЕ answer ДОЛЖЕН БЫТЬ СТРОГО НА РУССКОМ ЯЗЫКЕ."
 )
     
 
@@ -535,6 +537,7 @@ class SimpleReActAgent:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 response = await client.delete(
                     f"{self._booking_service_url}/bookings/{booking_id}",
+                    params={"user_id": user_id},
                 )
                 response.raise_for_status()
                 if response.status_code == 204 or not response.content:

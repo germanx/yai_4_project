@@ -73,6 +73,10 @@ curl http://localhost:8000/chat \
 
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Выведи список прямых рейсов из Шереметьево в Пулково за 2026-10-10"}'
+
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
   -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Выведи список рейсов из Шереметьево в Пулково за 2026-10-10"}'
 
 --
@@ -85,7 +89,18 @@ curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
   -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"покажи список бронирований"}'
 
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Отмени бронирование booking-001"}'
 
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Отмени бронирование booking-001"}'
+{"answer":"Извините, произошла ошибка при попытке отмены бронирования booking-001. Пожалуйста, свяжитесь с нашей службой поддержки для уточнения деталей и решения этой проблемы. Мы работаем над исправлением этой ситуации как можно скорее."}
+
+
+uv run pytest -q tests/test_agents.py tests/test_settings.py tests/test_rate_limit.py
+curl -sS -o /tmp/booking-openapi.json -w 'HTTP %{http_code}\n' http://localhost:8671/openapi.json && python -c 'import json; d=json.load(open("/tmp/booking-openapi.json")); print(json.dumps(d["paths"]["/bookings/{booking_id}"]["delete"], indent=2))'
 --------------------------------------------------------------
 ## Асинхронная обработка и streaming ответов
 
