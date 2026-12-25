@@ -171,6 +171,132 @@ def test_lists_airports_and_selects_code_by_city(
     assert "Казань" in llm.messages_seen[1][-1]["content"]
 
 
+def test_rejects_airport_code_not_returned_by_service(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    llm = ScriptedLLM(
+        [
+            ("airport_list", {"thought": "Найти код аэропорта."}),
+            finish("Код аэропорта Казани: XYZ"),
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-facts",
+            "session_id": "session-facts-airport",
+            "message": "Какой код у аэропорта в Казани?",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == (
+        "Не могу подтвердить эти данные по результатам сервиса бронирований. "
+        "Пожалуйста, повторите запрос."
+    )
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Рейс SU-9999 доступен.",
+        "Рейс SU-100 стоит 999999 RUB.",
+        "Рейс SU-100 стоит 999999.",
+    ],
+)
+def test_rejects_flight_or_price_not_returned_by_service(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+    answer: str,
+) -> None:
+    llm = ScriptedLLM(
+        [
+            (
+                "flight_list",
+                {
+                    "thought": "Найти доступные рейсы.",
+                    "origin": "SVO",
+                    "destination": "KZN",
+                    "departure_date": "2026-10-10",
+                },
+            ),
+            finish(answer),
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-facts",
+            "session_id": "session-facts-flight",
+            "message": "Найди рейс из Москвы в Казань.",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"].startswith("Не могу подтвердить")
+
+
+def test_rejects_booking_id_not_returned_by_service(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    llm = ScriptedLLM(
+        [
+            ("user_bookings", {"thought": "Проверить бронирования."}),
+            finish("Бронирование booking-999 отменено."),
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-facts",
+            "session_id": "session-facts-booking",
+            "message": "Какой статус моей брони?",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"].startswith("Не могу подтвердить")
+
+
+def test_rejects_booking_status_that_conflicts_with_service(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    with TestClient(booking_app) as booking_client:
+        created = booking_client.post(
+            "/bookings",
+            json={"user_id": "user-facts", "flight_id": "SU-100"},
+        ).json()
+
+    llm = ScriptedLLM(
+        [
+            ("user_bookings", {"thought": "Проверить статус брони."}),
+            finish(f"Бронирование {created['booking_id']} отменено."),
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-facts",
+            "session_id": "session-facts-status",
+            "message": "Какой статус моей брони?",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"].startswith("Не могу подтвердить")
+
+
 def test_searches_and_books_a_flight(
     monkeypatch: pytest.MonkeyPatch,
     booking_app: Any,

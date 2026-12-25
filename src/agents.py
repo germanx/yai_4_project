@@ -1,5 +1,6 @@
 import inspect
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from operator import add
@@ -106,6 +107,8 @@ SYSTEM_PROMPT = (
     "В поле answer инструмента finish всегда пиши полный, содержательный ответ с конкретными данными "
     "(коды аэропортов, названия, города, номера рейсов, цены, booking_id) — никогда не пиши в answer "
     "свои рассуждения или фразы вроде «список получен, можно вывести»."
+    " Указывай только коды аэропортов, номера рейсов, цены, идентификаторы и статусы, "
+    "которые подтверждены результатами инструментов. Не придумывай и не оценивай их."
     "Вызывай ровно один инструмент за шаг. "
     "В поле answer инструмента finish всегда пиши только фактический ответ пользователю на русском языке "
     "и никогда не придумывай реплики от имени пользователя. "
@@ -276,7 +279,166 @@ TOOLS = [
 class AgentStep:
     thought: str
     action: str
-    observation: str | None
+    observation: Any
+
+
+UNVERIFIED_FACTS_ANSWER = (
+    "Не могу подтвердить эти данные по результатам сервиса бронирований. "
+    "Пожалуйста, повторите запрос."
+)
+
+AIRPORT_CODE_PATTERN = re.compile(r"\b([A-Za-z]{3})\b")
+FLIGHT_ID_PATTERN = re.compile(r"\b([A-Z0-9]{1,3}-\d+)\b", re.IGNORECASE)
+BOOKING_ID_PATTERN = re.compile(r"\b(booking-\d+)\b", re.IGNORECASE)
+PRICE_PATTERN = re.compile(
+    r"(?P<amount>\d[\d \u00a0]*(?:[.,]\d+)?)\s*"
+    r"(?P<currency>RUB|USD|EUR|руб(?:ля|лей|ль)?\.?|₽|\$|€)",
+    re.IGNORECASE,
+)
+PRICE_CLAIM_PATTERN = re.compile(
+    r"\b(?:цена|стоимость|стоит|price|costs?)\b\s*"
+    r"(?:билета|рейса)?\s*[:—-]?\s*(?P<amount>\d[\d \u00a0]*)",
+    re.IGNORECASE,
+)
+STATUS_PATTERNS = {
+    "confirmed": re.compile(
+        r"\b(?:confirmed|подтвержден\w*|подтверждён\w*)\b",
+        re.IGNORECASE,
+    ),
+    "cancelled": re.compile(
+        r"\b(?:cancelled|canceled|отменен\w*|отменён\w*)\b",
+        re.IGNORECASE,
+    ),
+}
+NON_AIRPORT_CODES = {
+    "API",
+    "EUR",
+    "HTTP",
+    "JSON",
+    "LLM",
+    "RUB",
+    "RUR",
+    "USD",
+    "UTC",
+}
+
+
+def answer_is_grounded(answer: str, trace: list[AgentStep]) -> bool:
+    airport_codes: set[str] = set()
+    flight_ids: set[str] = set()
+    booking_statuses: dict[str, set[str]] = {}
+    prices: set[tuple[int, str]] = set()
+
+    def collect(value: Any) -> None:
+        if isinstance(value, list):
+            for item in value:
+                collect(item)
+            return
+        if not isinstance(value, dict):
+            return
+
+        code = value.get("code")
+        if isinstance(code, str):
+            airport_codes.add(code.upper())
+
+        for key in ("origin", "destination"):
+            airport = value.get(key)
+            if isinstance(airport, str):
+                airport_codes.add(airport.upper())
+
+        flight_id = value.get("flight_id")
+        if isinstance(flight_id, str):
+            flight_ids.add(flight_id.upper())
+
+        booking_id = value.get("booking_id")
+        if isinstance(booking_id, str):
+            booking_id = booking_id.lower()
+            statuses = booking_statuses.setdefault(booking_id, set())
+            status = value.get("status")
+            if isinstance(status, str):
+                statuses.add(status.lower())
+
+        price = value.get("price")
+        currency = value.get("currency")
+        if (
+            isinstance(price, (int, float))
+            and not isinstance(price, bool)
+            and isinstance(currency, str)
+        ):
+            prices.add((int(price), currency.upper()))
+
+    for step in trace:
+        collect(step.observation)
+        if (
+            step.action == "cancel_booking"
+            and isinstance(step.observation, str)
+            and "успешно отменено" in step.observation.casefold()
+        ):
+            match = BOOKING_ID_PATTERN.search(step.observation)
+            if match:
+                booking_statuses.setdefault(match.group(1).lower(), set()).add(
+                    "cancelled"
+                )
+
+    if any(
+        code.upper() not in airport_codes
+        and code.upper() not in NON_AIRPORT_CODES
+        for code in AIRPORT_CODE_PATTERN.findall(answer)
+    ):
+        return False
+
+    if any(
+        flight_id.upper() not in flight_ids
+        for flight_id in FLIGHT_ID_PATTERN.findall(answer)
+    ):
+        return False
+
+    if any(
+        booking_id.lower() not in booking_statuses
+        for booking_id in BOOKING_ID_PATTERN.findall(answer)
+    ):
+        return False
+
+    for match in PRICE_PATTERN.finditer(answer):
+        amount = int(re.sub(r"\D", "", match.group("amount")))
+        currency = match.group("currency").upper()
+        if currency in {"₽", "РУБ", "РУБЛЯ", "РУБЛЕЙ", "РУБЛЬ"}:
+            currency = "RUB"
+        elif currency == "$":
+            currency = "USD"
+        elif currency == "€":
+            currency = "EUR"
+        if (amount, currency) not in prices:
+            return False
+
+    known_price_amounts = {amount for amount, _ in prices}
+    for match in PRICE_CLAIM_PATTERN.finditer(answer):
+        amount = int(re.sub(r"\D", "", match.group("amount")))
+        if amount not in known_price_amounts:
+            return False
+
+    answer_statuses = {
+        status
+        for status, pattern in STATUS_PATTERNS.items()
+        if pattern.search(answer)
+    }
+    if answer_statuses:
+        answer_booking_ids = {
+            booking_id.lower()
+            for booking_id in BOOKING_ID_PATTERN.findall(answer)
+        }
+        if answer_booking_ids:
+            if any(
+                not answer_statuses <= booking_statuses.get(booking_id, set())
+                for booking_id in answer_booking_ids
+            ):
+                return False
+        elif not any(
+            answer_statuses <= statuses for statuses in booking_statuses.values()
+        ):
+            return False
+
+    return True
 
 
 # Результат отделяет публичный ответ от истории и диагностического журнала
@@ -434,8 +596,16 @@ class SimpleReActAgent:
 
                 if name == "finish":
                     # finish сохраняет финальный ответ и завершает ReAct-цикл
-                    final_answer = str(arguments.get("answer", ""))
-                    observation = "Итоговый ответ принят."
+                    candidate_answer = str(arguments.get("answer", ""))
+                    if answer_is_grounded(
+                        candidate_answer,
+                        state["trace"] + trace,
+                    ):
+                        final_answer = candidate_answer
+                        observation = "Итоговый ответ принят."
+                    else:
+                        final_answer = UNVERIFIED_FACTS_ANSWER
+                        observation = "Ответ содержал неподтверждённые данные."
                 else:
                     missing_fields = [
                         label
