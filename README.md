@@ -1,89 +1,149 @@
-# Sprint 4 - Project
+# ИИ-сервис бронирования авиабилетов
 
-## py install
-uv init 
-uv sync
+Демонстрационный сервис бронирования авиабилетов с чатом на FastAPI, отдельным сервисом бронирований и мониторингом в Prometheus и Grafana.
 
-source .venv/bin/activate
+## Архитектура
 
-uv add "fastapi[standard]"
-uv add openai
-uv add httpx
-uv add pydantic-settings
+```mermaid
+flowchart LR
+    Client["Клиент"] --> API["ИИ-сервис на FastAPI"]
+    API --> Agent["Агент LangGraph и инструменты"]
+    Agent --> LLM["Асинхронный клиент LLM"]
+    Agent --> Booking["Сервис бронирований"]
+    Prometheus -->|"сбор /metrics каждые 15 секунд"| API
+    Grafana -->|"запросы метрик"| Prometheus
+```
 
-uv add --dev pytest
-
-> специализированные инструменты для чтения SSE-потоков
-uv add --dev httpx-sse
-
-> rate-limiter
-uv add slowapi
-
-> user agent
-uv add langgraph
-
-> logs
-uv add structlog
-
-> user agent
-uv add prometheus-fastapi-instrumentator prometheus-client
-выведи список аэропортов
-
-## ollama
-ollama run qwen2.5:7b
-BASE_URL = os.getenv("LLM_BASE_URL", "http://127.0.0.1:11434/v1")
-
-## start
-uvicorn src.app:app --reload
-uv run uvicorn src.app:app --reload
-
-> tests
-uv run pytest tests/test_settings.py -v
-curl http://localhost:8000/docs
+- Приложение FastAPI принимает запросы чата и запускает агента LangGraph. Агент использует инструменты для поиска рейсов и управления бронированиями через отдельный сервис.
+- Общий асинхронный клиент LLM ограничивает число одновременных запросов к провайдеру. Адрес OpenAI-совместимого API задаётся через `BASE_URL`.
+- История диалога изолирована по паре `(user_id, session_id)`, предпочтения пользователя — по `user_id`.
+- Сервис бронирований хранит демонстрационное расписание и бронирования в памяти. Он отклоняет повторное активное бронирование одного и того же рейса одним пользователем, в том числе при одновременных запросах в рамках одного процесса.
+- Prometheus собирает метрики с `/metrics` API-сервиса. Grafana автоматически настраивает источник данных Prometheus и загружает дашборд из [`grafana/provisioning/`](grafana/provisioning/) и [`grafana/dashboards/ai-service.json`](grafana/dashboards/ai-service.json).
+- HTTP-запросы журналируются в структурированном формате JSON; содержимое запросов и учётные данные в журнал не записываются.
 
 
-## docker
-docker build -t fastapi-app:0.0.4 .
-docker run --rm --env-file=.env -p 8000:8000 fastapi-app:0.0.4
+## Настройка
 
-docker compose up
+Создайте локальный файл `.env` на основе `.env.example` и укажите параметры провайдера. Не добавляйте `.env` и реальные учётные данные в репозиторий или документацию.
+
+| Переменная | Обязательна | Назначение и значение по умолчанию |
+| --- | --- | --- |
+| `OPENAI_API_KEY` | Да | Учётные данные, принимаемые настроенным провайдером LLM. Значение в документации не приводится. |
+| `BASE_URL` | Нет | Адрес OpenAI-совместимого API. По умолчанию — `http://host.docker.internal:11434/v1` для локального провайдера, доступного из Docker. |
+| `DEFAULT_MODEL` | Нет | Модель, используемая, если запрос не задаёт другую; по умолчанию — `qwen2.5:7b`. |
+| `MAX_TOKENS` | Нет | Максимальное число выходных токенов; по умолчанию — `1000`. |
+| `LOG_LEVEL` | Нет | Уровень журналирования приложения; по умолчанию — `INFO`. |
+| `BOOKING_SERVICE_URL` | Нет | Адрес сервиса бронирований; в Compose по умолчанию — `http://booking-service:8671`. При локальном запуске API укажите `http://localhost:8671`. |
+| `BATCH_SIZE` | Нет | Максимальное число запросов в одной группе пакетного обработчика; по умолчанию — `8`. |
+| `BATCH_WINDOW_MS` | Нет | Интервал сбора пакета в миллисекундах; по умолчанию — `200`. |
+| `MAX_CONCURRENT_REQUESTS` | Нет | Максимальное число одновременных запросов к LLM; по умолчанию — `2`. |
+| `CHAT_RATE_LIMIT` | Нет | Ограничение частоты запросов чата; по умолчанию — `100/minute`. |
+| `RATE_LIMIT_RETRY_AFTER` | Нет | Значение `Retry-After` в секундах при превышении лимита; по умолчанию — `60`. |
+
+`OPENAI_API_KEY` требуется даже при использовании локального провайдера. Следуйте документации провайдера и храните учётные данные только в локальном `.env` или в хранилище секретов среды развёртывания.
+
+
+## Запуск
+
+### Docker Compose
+
+```bash
+cp .env.example .env
+
 docker compose up --build
-docker compose up -d --force-recreate api
-docker compose up -d --build --force-recreate api
+```
 
-docker compose down
-docker compose down --volumes
+API доступен по адресу `http://localhost:8000`, Prometheus — `http://localhost:9090`, Grafana — `http://localhost:3000`. При первом входе в Grafana используются стандартные учётные данные `admin` / `admin`; после входа смените пароль. Источник данных и дашборд настраиваются автоматически.
 
-> example
-docker run --env-file=.env -p 8000:8000 my-service
+Чтобы остановить сервисы, выполните `docker compose down`. Именованные тома с данными мониторинга при этом сохраняются.
 
-## Project CLI
-uvx --from ./agent-cli ai-flight-chat http://localhost:8000
+### Локальный запуск
 
-## Tests
-uv run pytest
+В первом терминале запустите сервис бронирований:
 
-=================
-### Test Requests
+```bash
+cd booking-service
+uv sync
+uv run uvicorn booking_service.app:app --host 0.0.0.0 --port 8671
+```
 
-curl http://localhost:8000/chat \
+Затем в корне репозитория задайте в `.env` значение `BOOKING_SERVICE_URL=http://localhost:8671` и запустите API:
+
+```bash
+uv sync
+uv run uvicorn src.app:app --reload
+```
+
+Интерактивная документация API доступна по адресу `http://localhost:8000/docs`.
+
+
+## Тесты
+
+Запуск тестов API и интеграционных тестов из корня репозитория:
+
+```bash
+uv sync
+uv run pytest -q
+```
+
+Отдельный запуск тестов сервиса бронирований:
+
+```bash
+cd booking-service
+uv sync
+uv run pytest -q
+```
+
+## Примеры запросов к чату
+
+`POST /chat` принимает поля `user_id`, `session_id` и `message`. Чтобы продолжить диалог, используйте ту же пару идентификаторов; для изоляции контекста другого пользователя задайте другой `user_id`.
+
+Список аэропортов:
+
+```bash
+curl -X POST http://localhost:8000/chat \
   -H "Content-Type: application/json" \
-  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Выведи список аэропортов"}'
+  -d '{
+    "user_id": "demo-user",
+    "session_id": "demo-session",
+    "message": "Покажи список аэропортов"
+  }'
 
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
   -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Какой код аэропорта Пулково"}'
+```
 
+Поиск по демонстрационному расписанию в том же диалоге:
+
+```bash
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
   -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Выведи список прямых рейсов из Шереметьево в Пулково за 2026-10-10"}'
 
-curl http://localhost:8000/chat \
+curl -X POST http://localhost:8000/chat \
   -H "Content-Type: application/json" \
-  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Выведи список рейсов из Шереметьево в Пулково за 2026-10-10"}'
+  -d '{
+    "user_id": "demo-user",
+    "session_id": "demo-session",
+    "message": "Найди рейс U6-1360 на 2026-10-10"
+  }'
+```
 
+В следующем запросе используйте идентификатор рейса, полученный в ответе поиска:
 
-> Make Booking
+```bash
+curl -X POST http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{
+    "user_id": "demo-user",
+    "session_id": "demo-session",
+    "message": "Забронируй найденный рейс"
+  }'
+```
+
+Make Booking
+```bash
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
   -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Забронируй рейс U6-1360 на 2026-10-10"}'
@@ -95,127 +155,32 @@ curl http://localhost:8000/chat \
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
   -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Отмени бронирование booking-001"}'
+```
 
---------------------------------------------------------------
-## Асинхронная обработка и streaming ответов
+## Мониторинг
 
-### Задание 3 из 6
+Docker Compose автоматически настраивает Prometheus и Grafana, не требуя ручного добавления дашборда. Prometheus собирает метрики с `api:8000/metrics` каждые 15 секунд, а Grafana использует автоматически настроенный источник данных Prometheus.
 
-> get output
-curl -N http://localhost:8000/chat/stream \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {
-        "role": "user",
-        "content": "Ответь одним коротким абзацем: зачем нужен streaming?"
-      }
-    ],
-    "temperature": 0.2
-  }'
+На дашборде представлены:
 
+- Частота HTTP-запросов во времени с разбивкой по эндпоинтам и количество ответов `429` за выбранный период.
+- `p95` длительности ответа по эндпоинтам.
+- Доли HTTP-ответов `4xx` и `5xx`, а также ошибки сервиса бронирований с группировкой по типу.
+- Количество токенов за выбранный период с разбивкой по моделям и количество вызовов инструментов агента с разбивкой по инструментам.
 
-### Задание 6 из 6
-  uv run python scripts/measure_ttft.py
+Для расчёта значений за выбранный интервал используется Prometheus `increase(...[$__range])`, а не накопленное с момента запуска значение счётчика. Если новая серия впервые попала в сбор метрик уже после увеличения счётчика, предыдущего значения для сравнения может не быть: первое значение `increase` за интервал может оказаться нулевым или недоступным. Перед диагностикой пустой панели дождитесь следующих циклов сбора метрик.
 
+Проверить метрики можно командой:
 
-## Batching
+```bash
+curl http://localhost:8000/metrics
+```
 
-### Задание 2 из 5
+В Prometheus откройте `http://localhost:9090/targets` и убедитесь, что цель API имеет состояние `UP`. В Grafana по адресу `http://localhost:3000` откройте дашборд **Эксплуатация ИИ-сервиса**.
 
-curl http://localhost:8000/chat/batch \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {
-        "role": "user",
-        "content": "Ответь одним коротким абзацем: зачем нужен batching?"
-      }
-    ],
-    "temperature": 0.2
-  }'
+## Известные ограничения
 
-
-### Задание 4 из 5 - Semaphore
-
-curl http://localhost:8000/chat \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {
-        "role": "user",
-        "content": "Ответь одним коротким абзацем: зачем нужен semaphore?"
-      }
-    ],
-    "temperature": 0.2
-  }'
-
-  curl -N http://localhost:8000/chat/stream \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {
-        "role": "user",
-        "content": "Ответь одним коротким абзацем: зачем нужен semaphore?"
-      }
-    ],
-    "temperature": 0.2
-  }'
-
-  curl http://localhost:8000/chat/batch \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {
-        "role": "user",
-        "content": "Ответь одним коротким абзацем: зачем нужен semaphore?"
-      }
-    ],
-    "temperature": 0.2
-  }'
-
-  ### Задание 5 из 5
-Теперь сравните три способа отправки запросов с помощью небольшого бенчмарка. Он покажет, сколько времени занимает обработка серии запросов и как меняются latency и throughput при последовательном, параллельном и батчевом запуске.
-
-
-## Rate Limiter
-### Задание 3 из 6
-uv run python scripts/check_rate_limit.py
-
-### Задание 6 из 6
-uv run pytest -s tests/test_rate_limit.py 
-
-
-
-## Observability
-
-### Prometheus
-Запустите стек из корня проекта командой `docker compose up --build`. Prometheus регулярно собирает метрики ИИ-сервиса по адресу `http://api:8000/metrics` (интервал — 15 секунд).
-
-Метрики доступны по адресу `http://localhost:8000/metrics`; Prometheus — `http://localhost:9090`; Grafana — `http://localhost:3000`.
-
-Grafana автоматически подключает Prometheus как datasource и загружает дашборд **Эксплуатация ИИ-сервиса** из пяти панелей: нагрузка и rate limit; p50/p95/p99 и максимальная задержка по endpoint; доли клиентских/серверных ошибок и ошибки booking-service по типу; токены по модели за выбранный период; число вызовов инструментов агента за выбранный период.
-
-Сервис публикует стандартные HTTP-метрики и собственные метрики: `ai_request_latency_seconds{endpoint}`, `llm_token_usage_total{model,endpoint}`, `agent_tool_calls_total{tool}` и `booking_service_errors_total{error_type}`. Дополнительные `ai_*` метрики используются для запросов к LLM и booking-service и отображаются на дашборде. Метрики сервиса доступны на `http://localhost:8000/metrics`.
-
-Метрики: `http://localhost:9090/targets` в папке `ai-service`.
-
-### HTTP-логи
-Для каждого HTTP-запроса сервис пишет событие `http_request_completed` в JSON Lines: в stdout и `logs/app.jsonl`. Запись содержит timestamp, уровень, метод, шаблон маршрута, HTTP-статус, длительность, модель, токены и категорию/безопасное описание ошибки. Тела запросов, query-параметры, API-ключи, URL подключения к модели и содержимое `.env` не записываются; access-логи Uvicorn отключены. Если модель не использовалась или провайдер не вернул token usage, поля токенов остаются `null`.
-
-
-#### Панели
-
-1. **Нагрузка и отклонения по лимиту** показывает запросы в секунду отдельно по эндпоинтам, скорость отклонений `429` и их количество за выбранный период. Рост линии эндпоинта указывает на увеличение нагрузки; число `429` позволяет сравнить объём отказов за интервал.
-2. **Время ответа по эндпоинтам** показывает `p95` — длительность, которую не превышают 95% запросов — вместе с медианой (`p50`), `p99` и самым долгим запросом с момента запуска процесса. Сравнение перцентилей помогает найти рост хвостовых задержек и проблемный эндпоинт.
-3. **Ошибки API и booking-service** показывает доли клиентских `4xx` и серверных `5xx` от HTTP-запросов по эндпоинтам, а также количество ошибок внутренних запросов за выбранный период по типам: HTTP 4xx/5xx, таймаут и ошибка соединения.
-4. **Токены по модели за выбранный период** суммирует потребление каждой LLM-модели в выбранном диапазоне времени. Сравнивайте модели и периоды, чтобы заметить изменение общего расхода и его распределения.
-5. **Вызовы инструментов за выбранный период** показывает число вызовов каждого инструмента агента. Изменение количества или распределения вызовов помогает заметить сдвиги в сценариях поиска рейсов и управления бронированиями.
-
-
-
-### Grafana
-Откройте http://localhost:3000. При первом локальном входе используйте имя пользователя admin и пароль admin: Grafana сразу предложит заменить стандартный пароль.
-Затем откройте http://localhost:3000/explore
-Дашборд **Эксплуатация ИИ-сервиса** доступен в разделе **Dashboards**.
-
+- История диалогов, предпочтения, расписание рейсов и бронирования хранятся в памяти и теряются при перезапуске соответствующего сервиса. 
+- `user_id` передаётся клиентом и не проходит аутентификацию. 
+- guardrails - не реализовывались.
+- Ограничение частоты запросов и состояние API хранятся в процессе и не синхронизируются между несколькими экземплярами.
