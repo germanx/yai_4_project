@@ -24,4 +24,4 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = [".", "booking-service/src", "agent-cli/src"]

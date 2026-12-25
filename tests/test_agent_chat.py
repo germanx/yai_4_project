@@ -1,0 +1,482 @@
+import asyncio
+import json
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from pydantic_settings import SettingsConfigDict
+
+from booking_service.app import create_app as create_booking_app
+from src.agents import SimpleReActAgent
+from src.app import AgentChatService, app, get_agent_chat_service
+from src.rate_limit import get_limiter
+from src.settings import Settings, get_settings
+
+
+class IsolatedSettings(Settings):
+    model_config = SettingsConfigDict(env_file=None, case_sensitive=False)
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[Settings],
+        init_settings: Any,
+        env_settings: Any,
+        dotenv_settings: Any,
+        file_secret_settings: Any,
+    ) -> tuple[Any, ...]:
+        return (init_settings,)
+
+
+@pytest.fixture(autouse=True)
+def reset_rate_limiter(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("CHAT_RATE_LIMIT", "100/minute")
+    get_settings.cache_clear()
+    get_limiter().reset()
+    yield
+    get_limiter().reset()
+    get_settings.cache_clear()
+
+
+class ScriptedLLM:
+    def __init__(
+        self,
+        replies: list[
+            tuple[str, dict[str, Any]]
+            | Callable[[list[dict[str, Any]]], tuple[str, dict[str, Any]]]
+        ],
+    ) -> None:
+        self.replies = iter(replies)
+        self.messages_seen: list[list[dict[str, Any]]] = []
+        self.call_number = 0
+
+    async def create_chat_completion(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        **_: Any,
+    ) -> SimpleNamespace:
+        self.messages_seen.append(messages)
+        reply = next(self.replies)
+        name, arguments = reply(messages) if callable(reply) else reply
+        self.call_number += 1
+        tool_call = SimpleNamespace(
+            id=f"call-{self.call_number}",
+            function=SimpleNamespace(
+                name=name,
+                arguments=json.dumps(arguments, ensure_ascii=False),
+            ),
+        )
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content=None, tool_calls=[tool_call])
+                )
+            ]
+        )
+
+
+def finish(answer: str) -> tuple[str, dict[str, Any]]:
+    return "finish", {"thought": "Задача выполнена.", "answer": answer}
+
+
+def finish_from_tool(
+    messages: list[dict[str, Any]],
+) -> tuple[str, dict[str, Any]]:
+    result = json.loads(messages[-1]["content"])
+    airport = next(item for item in result if item["city"] == "Казань")
+    return finish(f"Код аэропорта Казани: {airport['code']}")
+
+
+def finish_from_booking(
+    messages: list[dict[str, Any]],
+) -> tuple[str, dict[str, Any]]:
+    result = json.loads(messages[-1]["content"])
+    return finish(f"Создано бронирование: {result['booking_id']}")
+
+
+def connect_booking_service(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+    *,
+    handler: Callable[[httpx.Request], httpx.Response] | None = None,
+) -> None:
+    async_client = httpx.AsyncClient
+
+    def create_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        transport = (
+            httpx.MockTransport(handler)
+            if handler is not None
+            else httpx.ASGITransport(app=booking_app)
+        )
+        kwargs["transport"] = transport
+        return async_client(*args, **kwargs)
+
+    monkeypatch.setattr("src.agents.httpx.AsyncClient", create_client)
+
+
+def chat_client(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+    llm: ScriptedLLM,
+    *,
+    booking_handler: Callable[[httpx.Request], httpx.Response] | None = None,
+) -> TestClient:
+    connect_booking_service(
+        monkeypatch,
+        booking_app,
+        handler=booking_handler,
+    )
+    agent = SimpleReActAgent(llm, IsolatedSettings(openai_api_key="test-key"))
+    service = AgentChatService(agent)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_agent_chat_service,
+        lambda: service,
+    )
+    return TestClient(app)
+
+
+@pytest.fixture
+def booking_app():
+    return create_booking_app()
+
+
+def test_lists_airports_and_selects_code_by_city(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    llm = ScriptedLLM(
+        [
+            ("airport_list", {"thought": "Нужно найти аэропорт Казани."}),
+            finish_from_tool,
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-airport",
+            "session_id": "session-airport",
+            "message": "Какой код у аэропорта в Казани?",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Код аэропорта Казани: KZN"
+    assert "Казань" in llm.messages_seen[1][-1]["content"]
+
+
+def test_searches_and_books_a_flight(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    llm = ScriptedLLM(
+        [
+            (
+                "flight_list",
+                {
+                    "thought": "Найти рейс.",
+                    "origin": "SVO",
+                    "destination": "KZN",
+                    "departure_date": "2026-10-10",
+                    "direct_only": True,
+                },
+            ),
+            (
+                "create_booking",
+                {"thought": "Забронировать выбранный рейс.", "flight_id": "SU-100"},
+            ),
+            finish_from_booking,
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-booking",
+            "session_id": "session-booking",
+            "message": "Найди и забронируй прямой рейс в Казань.",
+        },
+    )
+    with TestClient(booking_app) as booking_client:
+        bookings = booking_client.get("/users/user-booking/bookings").json()
+
+    assert response.status_code == 200
+    assert len(bookings) == 1
+    assert bookings[0]["flight_id"] == "SU-100"
+    assert bookings[0]["status"] == "confirmed"
+
+
+def test_views_and_cancels_a_booking(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    with TestClient(booking_app) as booking_client:
+        created = booking_client.post(
+            "/bookings",
+            json={"user_id": "user-cancel", "flight_id": "SU-100"},
+        )
+    booking_id = created.json()["booking_id"]
+
+    def finish_if_cancelled(
+        messages: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any]]:
+        bookings = json.loads(messages[-1]["content"])
+        state = next(item["status"] for item in bookings if item["booking_id"] == booking_id)
+        return finish(f"Статус бронирования: {state}")
+
+    llm = ScriptedLLM(
+        [
+            ("user_bookings", {"thought": "Показать бронирования."}),
+            (
+                "cancel_booking",
+                {"thought": "Отменить бронирование.", "booking_id": booking_id},
+            ),
+            ("user_bookings", {"thought": "Проверить статус."}),
+            finish_if_cancelled,
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-cancel",
+            "session_id": "session-cancel",
+            "message": "Покажи и отмени бронирование.",
+        },
+    )
+    with TestClient(booking_app) as booking_client:
+        bookings = booking_client.get("/users/user-cancel/bookings").json()
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Статус бронирования: cancelled"
+    assert bookings[0]["status"] == "cancelled"
+
+
+def test_preserves_preferences_in_session_history(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    def answer_using_preference(
+        messages: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any]]:
+        history_text = " ".join(message.get("content") or "" for message in messages)
+        preference = (
+            "Учту предпочтение: только прямые рейсы."
+            if "Предпочитаю прямые рейсы" in history_text
+            else "Предпочтение не найдено."
+        )
+        return finish(preference)
+
+    llm = ScriptedLLM([finish("Запомнил, что вы предпочитаете прямые рейсы."), answer_using_preference])
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    first = client.post(
+        "/chat",
+        json={
+            "user_id": "user-pref",
+            "session_id": "session-pref",
+            "message": "Предпочитаю прямые рейсы.",
+        },
+    )
+    second = client.post(
+        "/chat",
+        json={
+            "user_id": "user-pref",
+            "session_id": "session-pref",
+            "message": "Подбери мне рейс.",
+        },
+    )
+
+    assert first.status_code == second.status_code == 200
+    assert second.json()["answer"] == "Учту предпочтение: только прямые рейсы."
+    assert any(
+        "Предпочитаю прямые рейсы" in (message.get("content") or "")
+        for message in llm.messages_seen[1]
+    )
+
+
+def test_isolates_users_and_sessions() -> None:
+    def echo_latest_user(
+        messages: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any]]:
+        latest = next(item["content"] for item in reversed(messages) if item["role"] == "user")
+        return finish(latest)
+
+    class EchoLLM(ScriptedLLM):
+        async def create_chat_completion(self, *, messages: list[dict[str, Any]], **kwargs: Any):
+            self.messages_seen.append(messages)
+            name, arguments = echo_latest_user(messages)
+            self.call_number += 1
+            tool_call = SimpleNamespace(
+                id=f"echo-{self.call_number}",
+                function=SimpleNamespace(
+                    name=name,
+                    arguments=json.dumps(arguments),
+                ),
+            )
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content=None, tool_calls=[tool_call])
+                    )
+                ]
+            )
+
+    llm = EchoLLM([])
+    service = AgentChatService(
+        SimpleReActAgent(llm, IsolatedSettings(openai_api_key="test-key"))
+    )
+
+    async def run_dialogues() -> None:
+        await service.chat("alice", "shared-session", "ALICE_PRIVATE")
+        await service.chat("bob", "shared-session", "BOB_PRIVATE")
+        await service.chat("alice", "other-session", "ALICE_OTHER_SESSION")
+        await service.chat("alice", "shared-session", "ALICE_CONTINUED")
+
+    asyncio.run(run_dialogues())
+
+    bob_context = llm.messages_seen[1]
+    alice_other_context = llm.messages_seen[2]
+    alice_continued_context = llm.messages_seen[3]
+    assert all("ALICE_PRIVATE" not in str(message) for message in bob_context)
+    assert all("ALICE_PRIVATE" not in str(message) for message in alice_other_context)
+    assert any("ALICE_PRIVATE" in str(message) for message in alice_continued_context)
+
+
+def test_runs_parallel_dialogues_without_mixing_context() -> None:
+    class ParallelLLM(ScriptedLLM):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.started = 0
+            self.active = 0
+            self.max_active = 0
+            self.both_started = asyncio.Event()
+
+        async def create_chat_completion(
+            self,
+            *,
+            messages: list[dict[str, Any]],
+            **kwargs: Any,
+        ) -> SimpleNamespace:
+            self.messages_seen.append(messages)
+            self.started += 1
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            if self.started == 2:
+                self.both_started.set()
+            await asyncio.wait_for(self.both_started.wait(), timeout=2)
+            self.active -= 1
+            name, arguments = echo_latest_user(messages)
+            self.call_number += 1
+            tool_call = SimpleNamespace(
+                id=f"parallel-{self.call_number}",
+                function=SimpleNamespace(name=name, arguments=json.dumps(arguments)),
+            )
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content=None, tool_calls=[tool_call])
+                    )
+                ]
+            )
+
+    def echo_latest_user(
+        messages: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any]]:
+        latest = next(item["content"] for item in reversed(messages) if item["role"] == "user")
+        return finish(latest)
+
+    llm = ParallelLLM()
+    service = AgentChatService(
+        SimpleReActAgent(llm, IsolatedSettings(openai_api_key="test-key"))
+    )
+
+    async def run_parallel() -> list[Any]:
+        return await asyncio.gather(
+            service.chat("user-a", "session-a", "CONTEXT_A"),
+            service.chat("user-b", "session-b", "CONTEXT_B"),
+        )
+
+    results = asyncio.run(run_parallel())
+
+    assert llm.max_active == 2
+    assert "CONTEXT_A" in results[0].answer
+    assert "CONTEXT_B" in results[1].answer
+    assert all(
+        not ("CONTEXT_A" in str(messages) and "CONTEXT_B" in str(messages))
+        for messages in llm.messages_seen
+    )
+
+
+def test_reports_booking_service_error_without_real_llm(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    def unavailable(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"detail": "temporarily unavailable"})
+
+    def finish_with_error(
+        messages: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any]]:
+        observation = messages[-1]["content"]
+        return finish(f"Сервис бронирований недоступен: {'503' in observation}")
+
+    llm = ScriptedLLM(
+        [
+            ("airport_list", {"thought": "Получить данные."}),
+            finish_with_error,
+        ]
+    )
+    client = chat_client(
+        monkeypatch,
+        booking_app,
+        llm,
+        booking_handler=unavailable,
+    )
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-error",
+            "session_id": "session-error",
+            "message": "Покажи аэропорты.",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Сервис бронирований недоступен: True"
+    assert llm.messages_seen[1][-1]["content"].find("503") >= 0
+
+
+def test_rate_limits_agent_chat(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    from src.settings import get_settings
+
+    monkeypatch.setenv("CHAT_RATE_LIMIT", "1/minute")
+    get_settings.cache_clear()
+    get_limiter().reset()
+    llm = ScriptedLLM([finish("Первый ответ."), finish("Второй ответ.")])
+    client = chat_client(monkeypatch, booking_app, llm)
+    payload = {
+        "user_id": "user-limit",
+        "session_id": "session-limit",
+        "message": "Привет.",
+    }
+
+    first = client.post("/chat", json=payload)
+    second = client.post("/chat", json=payload)
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+    assert second.headers["Retry-After"] == "60"
+    assert len(llm.messages_seen) == 1

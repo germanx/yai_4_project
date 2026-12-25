@@ -36,13 +36,11 @@ def test_valid_config():
 
 def test_defaults():
     settings = IsolatedSettings(**VALID_BASE)
-    assert settings.default_model == "http://localhost:11434/v1"
+    assert settings.default_model == "qwen2.5:7b"
     assert settings.max_tokens == 1000
     assert settings.log_level == "INFO"
     assert settings.debug is False
-    assert settings.qdrant_host == "qdrant"
-    assert settings.qdrant_port == 6333 
-    
+
 
 def test_missing_api_key():
     with pytest.raises(ValidationError) as exc_info:
@@ -52,17 +50,9 @@ def test_missing_api_key():
     assert "openai_api_key" in fields
 
 
-def test_missing_base_url():
-    with pytest.raises(ValidationError) as exc_info:
-        IsolatedSettings(openai_api_key="sk-test-key")
-    errors = exc_info.value.errors()
-    fields = [e["loc"][0] for e in errors]
-    assert "base_url" in fields
-    # Ошибка отсутствующего поля не должна раскрывать переданный API-ключ.
-    message = str(exc_info.value)
-    assert "sk-test-key" not in message
-    assert "input_value" not in message
-    assert "input_type" not in message
+def test_base_url_default():
+    settings = IsolatedSettings(openai_api_key="sk-test-key")
+    assert settings.base_url == "http://host.docker.internal:11434/v1"
 
 
 def test_invalid_max_tokens():

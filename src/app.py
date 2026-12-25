@@ -63,9 +63,9 @@ class AgentChatService:
     def __init__(self, agent: SimpleReActAgent) -> None:
         self._agent = agent
         # Словарь `session_id` -> история сообщений
-        self._histories: dict[str, list[dict[str, Any]]] = {}
-        # Словарь `session_id` -> `Lock`
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._histories: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        # Блокировка изолирована одновременно по пользователю и сессии.
+        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     async def chat(
         self,
@@ -76,19 +76,17 @@ class AgentChatService:
         """
         Метод берёт нужный Lock, и вызывает агента с правильной историей сообщений
         """
-        lock = self._locks.setdefault(
-            session_id,
-            asyncio.Lock(),
-        )
+        session_key = (user_id, session_id)
+        lock = self._locks.setdefault(session_key, asyncio.Lock())
 
         async with lock:
-            history = self._histories.get(session_id)
+            history = self._histories.get(session_key)
             result = await self._agent.run(
                 f"[user_id: {user_id}] {message}",
                 user_id=user_id,
                 history=history,
             )
-            self._histories[session_id] = result.messages
+            self._histories[session_key] = result.messages
 
         return result
 
@@ -388,7 +386,9 @@ def get_agent_chat_service(
 
 
 @app.post("/chat", response_model=AgentChatResponse)
+@limiter.limit(get_chat_rate_limit)
 async def agent_chat(
+    request: Request,
     payload: AgentChatRequest,
     service: Annotated[
         AgentChatService,

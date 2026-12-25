@@ -4,19 +4,15 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
-from src.app import app, get_llm_client
+from src.app import app, get_agent_chat_service
 from src.rate_limit import get_limiter
 from src.settings import get_settings
 
 
 PAYLOAD = {
-    "messages": [
-        {
-            "role": "user",
-            "content": "Сколько будет два плюс два?",
-        }
-    ],
-    "max_tokens": 20,
+    "user_id": "user-42",
+    "session_id": "session-42",
+    "message": "Сколько будет два плюс два?",
 }
 
 
@@ -38,32 +34,22 @@ def reset_rate_limiter(monkeypatch: pytest.MonkeyPatch):
     get_settings.cache_clear()
 
 @pytest.fixture
-def llm_client_stub():
+def agent_chat_service_stub():
     """
-    Замена get_llm_client на AsyncMock
-    Данный объект при вызове create_chat_completion не будет
-    делать настоящий API-вызов, вместо этого он вернёт заранее
-    заготовленное сообщение
+    Заглушка сервиса диалогов без вызова агента или LLM.
     """
-    response = SimpleNamespace(
-        choices=[
-            SimpleNamespace(
-                message=SimpleNamespace(content="четыре"),
-            )
-        ],
-        usage=SimpleNamespace(total_tokens=1),
+    stub = SimpleNamespace(
+        chat=AsyncMock(return_value=SimpleNamespace(answer="четыре"))
     )
-    stub = AsyncMock()
-    stub.create_chat_completion.return_value = response
-    app.dependency_overrides[get_llm_client] = lambda: stub
+    app.dependency_overrides[get_agent_chat_service] = lambda: stub
 
     yield stub
 
-    app.dependency_overrides.pop(get_llm_client, None)
+    app.dependency_overrides.pop(get_agent_chat_service, None)
 
 
 def test_rate_limit_rejects_requests_after_tenth(
-    llm_client_stub,
+    agent_chat_service_stub,
 ) -> None:
     client = TestClient(app, client=("192.0.2.1", 50000))
 
@@ -77,7 +63,7 @@ def test_rate_limit_rejects_requests_after_tenth(
     assert [
         response.status_code for response in responses[10:]
     ] == [429] * 5
-    assert llm_client_stub.create_chat_completion.await_count == 10
+    assert agent_chat_service_stub.chat.await_count == 10
 
     for response in responses[10:]:
         assert response.headers["Retry-After"] == "60"
@@ -86,7 +72,7 @@ def test_rate_limit_rejects_requests_after_tenth(
         }
 
 
-def test_burst_is_isolated_by_ip(llm_client_stub) -> None:
+def test_burst_is_isolated_by_ip(agent_chat_service_stub) -> None:
     requests_by_ip = {
         "192.0.2.1": 30,
         "192.0.2.2": 5,
@@ -117,4 +103,4 @@ def test_burst_is_isolated_by_ip(llm_client_stub) -> None:
         ("192.0.2.4", 5, 0),
         ("192.0.2.5", 5, 0),
     ]
-    assert llm_client_stub.create_chat_completion.await_count == 30 
+    assert agent_chat_service_stub.chat.await_count == 30
