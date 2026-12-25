@@ -54,6 +54,17 @@ def booking_service_error(
     )
 
 
+REQUIRED_TOOL_FIELDS: dict[str, dict[str, str]] = {
+    "flight_list": {
+        "origin": "аэропорт вылета",
+        "destination": "аэропорт прилёта",
+        "departure_date": "дата вылета",
+    },
+    "create_booking": {"flight_id": "выбранный рейс"},
+    "cancel_booking": {"booking_id": "номер бронирования"},
+}
+
+
 # Системный промпт задаёт протокол ReAct для каждого шага графа
 # thought хранит явное рассуждение, а finish завершает цикл
 SYSTEM_PROMPT = (
@@ -62,6 +73,10 @@ SYSTEM_PROMPT = (
     "Ты — простой ReAct-агент. Решай задачу с помощью доступных "
     "инструментов. Перед каждым действием кратко заполняй поле "
     "thought: что уже известно и что нужно сделать дальше. "
+    "Перед вызовом инструмента проверь, что все необходимые данные явно указаны "
+    "пользователем или получены из результатов предыдущих инструментов. Ничего не додумывай. "
+    "Если данных не хватает, не вызывай инструмент: заверши ход через finish и задай "
+    "пользователю конкретный уточняющий вопрос. "
     "Коды аэропортов вылета и прилёта можно найти по коду рейса. "
     "После успешного вызова create_booking ОБЯЗАТЕЛЬНО укажи в итоговом ответе (поле answer инструмента finish) "
     "идентификатор созданного бронирования (booking_id), полученный из ответа инструмента. "
@@ -400,6 +415,19 @@ class SimpleReActAgent:
                     final_answer = str(arguments.get("answer", ""))
                     observation = "Итоговый ответ принят."
                 else:
+                    missing_fields = [
+                        label
+                        for field, label in REQUIRED_TOOL_FIELDS.get(name, {}).items()
+                        if not isinstance(arguments.get(field), str)
+                        or not arguments[field].strip()
+                    ]
+                    if missing_fields:
+                        raise ValueError(
+                            "Не хватает данных: "
+                            f"{', '.join(missing_fields)}. "
+                            "Уточни их у пользователя перед повторным вызовом."
+                        )
+
                     # Остальные имена разрешаются через реестр экземпляра
                     if name in {"create_booking", "user_bookings", "cancel_booking"}:
                         arguments["user_id"] = state["user_id"]

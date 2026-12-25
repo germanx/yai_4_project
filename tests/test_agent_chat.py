@@ -213,6 +213,125 @@ def test_searches_and_books_a_flight(
     assert bookings[0]["status"] == "confirmed"
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "question"),
+    [
+        (
+            "flight_list",
+            {
+                "thought": "Найти рейс.",
+                "origin": "SVO",
+                "destination": "KZN",
+            },
+            "дату вылета",
+        ),
+        (
+            "create_booking",
+            {"thought": "Создать бронирование."},
+            "выбранный рейс",
+        ),
+        (
+            "cancel_booking",
+            {"thought": "Отменить бронирование."},
+            "номер бронирования",
+        ),
+    ],
+)
+def test_asks_for_missing_tool_data_before_calling_booking_service(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+    tool_name: str,
+    arguments: dict[str, Any],
+    question: str,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def unexpected_request(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500, request=request)
+
+    def ask_for_missing_data(
+        messages: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any]]:
+        assert "Не хватает данных" in messages[-1]["content"]
+        return finish(f"Уточните, пожалуйста, {question}.")
+
+    llm = ScriptedLLM(
+        [
+            (tool_name, arguments),
+            ask_for_missing_data,
+        ]
+    )
+    client = chat_client(
+        monkeypatch,
+        booking_app,
+        llm,
+        booking_handler=unexpected_request,
+    )
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-missing",
+            "session_id": f"session-missing-{tool_name}",
+            "message": "Выполни операцию.",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == f"Уточните, пожалуйста, {question}."
+    assert requests == []
+    assert "Ничего не додумывай" in llm.messages_seen[0][0]["content"]
+
+
+def test_shows_only_current_users_bookings(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    with TestClient(booking_app) as booking_client:
+        own_booking = booking_client.post(
+            "/bookings",
+            json={"user_id": "user-list", "flight_id": "SU-100"},
+        ).json()
+        other_booking = booking_client.post(
+            "/bookings",
+            json={"user_id": "user-other", "flight_id": "SU-100"},
+        ).json()
+
+    def finish_with_bookings(
+        messages: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any]]:
+        bookings = json.loads(messages[-1]["content"])
+        details = "; ".join(
+            f"{item['booking_id']}: рейс {item['flight_id']}, статус {item['status']}"
+            for item in bookings
+        )
+        return finish(f"Ваши бронирования: {details}")
+
+    llm = ScriptedLLM(
+        [
+            ("user_bookings", {"thought": "Показать бронирования пользователя."}),
+            finish_with_bookings,
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-list",
+            "session_id": "session-list",
+            "message": "Покажи мои бронирования.",
+        },
+    )
+
+    assert response.status_code == 200
+    answer = response.json()["answer"]
+    assert own_booking["booking_id"] in answer
+    assert own_booking["flight_id"] in answer
+    assert other_booking["booking_id"] not in answer
+
+
 def test_views_and_cancels_a_booking(
     monkeypatch: pytest.MonkeyPatch,
     booking_app: Any,
