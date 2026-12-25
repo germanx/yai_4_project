@@ -17,8 +17,11 @@ from src.settings import Settings
 SYSTEM_PROMPT = (
     "Ты — простой ReAct-агент. Решай задачу с помощью доступных "
     "инструментов. Перед каждым действием кратко заполняй поле "
-    "thought: что уже известно и что нужно сделать дальше. Когда "
-    "данных достаточно, вызови finish и передай итоговый ответ поле answer. "
+    "thought: что уже известно и что нужно сделать дальше. "
+    "Коды аэропортов вылета и прилёта можно найти по коду рейса. "
+    "После успешного вызова create_booking ОБЯЗАТЕЛЬНО укажи в итоговом ответе (поле answer инструмента finish) "
+    "идентификатор созданного бронирования (booking_id), полученный из ответа инструмента. "
+    "Когда данных достаточно, вызови finish и передай итоговый ответ поле answer. "
     "В поле answer инструмента finish всегда пиши полный, содержательный ответ с конкретными данными "
     "(коды аэропортов, названия, города, номера рейсов, цены, booking_id) — никогда не пиши в answer "
     "свои рассуждения или фразы вроде «список получен, можно вывести»."
@@ -113,6 +116,48 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "user_bookings",
+            "description": (
+                "Получает список всех бронирований текущего пользователя."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "thought": {
+                        "type": "string",
+                        "description": "Краткое обоснование, зачем требуется получить список бронирований пользователя.",
+                    },
+                },
+                "required": ["thought"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_booking",
+            "description": (
+                "Отменяет существующее бронирование текущего пользователя по его идентификатору."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "thought": {
+                        "type": "string",
+                        "description": "Краткое обоснование, зачем отменяется бронирование.",
+                    },
+                    "booking_id": {
+                        "type": "string",
+                        "description": "Идентификатор бронирования (booking_id) для отмены.",
+                    },
+                },
+                "required": ["thought", "booking_id"],
+            },
+        },
+    },
     # finish — служебный инструмент вместо свободного текстового ответа
     # Такой вызов даёт единый формат Thought → Action → Final Answer
     {
@@ -195,6 +240,8 @@ class SimpleReActAgent:
             "airport_list": self._airport_list,
             "flight_list": self._flight_list,
             "create_booking": self._create_booking,
+            "user_bookings": self._user_bookings,
+            "cancel_booking": self._cancel_booking,
         }
 
         # Граф имеет цикл agent → tools → agent и две точки выхода
@@ -308,7 +355,7 @@ class SimpleReActAgent:
                     observation = "Итоговый ответ принят."
                 else:
                     # Остальные имена разрешаются через реестр экземпляра
-                    if name == "create_booking":
+                    if name in {"create_booking", "user_bookings", "cancel_booking"}:
                         arguments["user_id"] = state["user_id"]
 
                     function = self._tool_functions[name]
@@ -401,7 +448,7 @@ class SimpleReActAgent:
                 return str(message["content"])
         return "Агент не вернул ответ."
 
-
+    # TOOLS
     async def _airport_list(self) -> list[dict[str, str]]:
         """Отправляет пустой запрос и получает полный список аэропортов."""
         try:
@@ -411,7 +458,6 @@ class SimpleReActAgent:
                 return response.json()
         except httpx.HTTPError as e:
             raise RuntimeError(f"Ошибка при запросе к booking-service: {e}") from e
-
 
     async def _flight_list(
         self,
@@ -442,7 +488,6 @@ class SimpleReActAgent:
         except httpx.HTTPError as e:
             raise RuntimeError(f"Ошибка при запросе к booking-service: {e}") from e
 
-
     async def _create_booking(
         self,
         user_id: str,
@@ -464,7 +509,40 @@ class SimpleReActAgent:
         except httpx.HTTPError as e:
             raise RuntimeError(f"Ошибка при создании бронирования в booking-service: {e}") from e
 
+    async def _user_bookings(self, user_id: str) -> list[dict[str, Any]]:
+        """Получает список бронирований указанного пользователя."""
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(
+                    f"{self._booking_service_url}/users/{user_id}/bookings",
+                )
+                response.raise_for_status()
+                return response.json()
+        except httpx.HTTPError as e:
+            raise RuntimeError(f"Ошибка при получении бронирований из booking-service: {e}") from e
 
+    async def _cancel_booking(
+        self,
+        user_id: str,
+        booking_id: str,
+    ) -> dict[str, Any] | str:
+        """Отменяет бронирование, предварительно убедившись, что оно принадлежит пользователю."""
+        bookings = await self._user_bookings(user_id)
+        if not any(str(b.get("booking_id") or b.get("id")) == str(booking_id) for b in bookings):
+            raise ValueError(f"Бронирование {booking_id} не найдено среди бронирований пользователя.")
+
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.delete(
+                    f"{self._booking_service_url}/bookings/{booking_id}",
+                )
+                response.raise_for_status()
+                if response.status_code == 204 or not response.content:
+                    return f"Бронирование {booking_id} успешно отменено."
+                return response.json()
+        except httpx.HTTPError as e:
+            raise RuntimeError(f"Ошибка при отмене бронирования в booking-service: {e}") from e
+        
 
 async def main() -> None:
     from src.settings import get_settings
@@ -486,12 +564,6 @@ async def main() -> None:
     try:
         result = await agent.run(
             "Выведи список кодов аэропортов."
-        )
-        print_steps(result)
-
-        result = await agent.run(
-            "А теперь вычти из результата 5.",
-            history=result.messages,
         )
         print_steps(result)
     finally:
