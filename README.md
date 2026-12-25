@@ -60,6 +60,10 @@ docker run --env-file=.env -p 8000:8000 my-service
 ## Project CLI
 uvx --from ./agent-cli ai-flight-chat http://localhost:8000
 
+## Tests
+uv run pytest
+
+=================
 ### Requests
 выведи список аэропортов
 

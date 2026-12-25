@@ -19,6 +19,28 @@ class BookingServiceError(RuntimeError):
         self.status_code = status_code
 
 
+def booking_service_client_error(status_code: int, detail: Any) -> str:
+    known_messages = {
+        "flight not found": "Выбранный рейс не найден. Проверьте его номер.",
+        "no seats available": "На выбранном рейсе нет свободных мест. Выберите другой рейс.",
+        "booking already exists": "У вас уже есть активное бронирование на этот рейс.",
+        "booking not found": "Бронирование не найдено или недоступно для этого пользователя.",
+        "booking is cancelled": "Это бронирование уже отменено.",
+    }
+    normalized_detail = detail.strip().lower() if isinstance(detail, str) else ""
+    if normalized_detail in known_messages:
+        return known_messages[normalized_detail]
+    if status_code == 404:
+        return "Запрошенный рейс или бронирование не найдено."
+    if status_code == 409:
+        return "Операцию нельзя выполнить из-за текущего состояния бронирования."
+    if status_code == 422:
+        return "Сервис бронирований не принял данные. Проверьте их и повторите запрос."
+    if status_code == 429:
+        return "Сервис бронирований перегружен. Повторите запрос позже."
+    return "Сервис бронирований отклонил запрос. Проверьте данные и повторите."
+
+
 def booking_service_error(
     action: str,
     error: httpx.HTTPError,
@@ -42,10 +64,10 @@ def booking_service_error(
         except ValueError:
             payload = {}
         detail = payload.get("detail") if isinstance(payload, dict) else None
-        description = str(detail) if detail else "запрос отклонён"
+        description = booking_service_client_error(status_code, detail)
         return BookingServiceError(
             status_code,
-            f"Ошибка сервиса бронирований (HTTP {status_code}): {description}.",
+            f"Ошибка сервиса бронирований: {description}",
         )
 
     return BookingServiceError(

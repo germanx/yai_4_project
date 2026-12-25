@@ -599,12 +599,27 @@ def test_invalid_chat_request_returns_descriptive_422(
     assert any(field in str(error["loc"]) for error in response.json()["detail"])
 
 
-def test_preserves_actionable_booking_service_4xx_error(
+@pytest.mark.parametrize(
+    ("service_detail", "expected_description"),
+    [
+        (
+            "No seats available",
+            "На выбранном рейсе нет свободных мест. Выберите другой рейс.",
+        ),
+        (
+            "Unexpected upstream message",
+            "Операцию нельзя выполнить из-за текущего состояния бронирования.",
+        ),
+    ],
+)
+def test_localizes_booking_service_4xx_errors(
     monkeypatch: pytest.MonkeyPatch,
     booking_app: Any,
+    service_detail: str,
+    expected_description: str,
 ) -> None:
     def conflict(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(409, json={"detail": "No seats available"})
+        return httpx.Response(409, json={"detail": service_detail})
 
     llm = ScriptedLLM(
         [
@@ -632,8 +647,9 @@ def test_preserves_actionable_booking_service_4xx_error(
 
     assert response.status_code == 409
     assert response.json() == {
-        "detail": "Ошибка сервиса бронирований (HTTP 409): No seats available."
+        "detail": f"Ошибка сервиса бронирований: {expected_description}"
     }
+    assert service_detail not in response.json()["detail"]
 
 
 def test_rate_limits_agent_chat(
