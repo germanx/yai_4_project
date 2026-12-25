@@ -64,8 +64,7 @@ uvx --from ./agent-cli ai-flight-chat http://localhost:8000
 uv run pytest
 
 =================
-### Requests
-выведи список аэропортов
+### Test Requests
 
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
@@ -83,7 +82,7 @@ curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
   -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Выведи список рейсов из Шереметьево в Пулково за 2026-10-10"}'
 
---
+
 > Make Booking
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
@@ -97,16 +96,6 @@ curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
   -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Отмени бронирование booking-001"}'
 
-curl http://localhost:8000/chat \
-  -H "Content-Type: application/json" \
-  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Отмени бронирование booking-001"}'
-{"answer":"Извините, произошла ошибка при попытке отмены бронирования booking-001. Пожалуйста, свяжитесь с нашей службой поддержки для уточнения деталей и решения этой проблемы. Мы работаем над исправлением этой ситуации как можно скорее."}
-
-
-uv run pytest -q tests/test_agents.py tests/test_settings.py tests/test_rate_limit.py
-curl -sS -o /tmp/booking-openapi.json -w 'HTTP %{http_code}\n' http://localhost:8671/openapi.json && python -c 'import json; d=json.load(open("/tmp/booking-openapi.json")); print(json.dumps(d["paths"]["/bookings/{booking_id}"]["delete"], indent=2))'
-
-
 --------------------------------------------------------------
 ## Асинхронная обработка и streaming ответов
 
@@ -114,54 +103,6 @@ curl -sS -o /tmp/booking-openapi.json -w 'HTTP %{http_code}\n' http://localhost:
 
 > get output
 curl -N http://localhost:8000/chat/stream \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {
-        "role": "user",
-        "content": "Ответь одним коротким абзацем: зачем нужен streaming?"
-      }
-    ],
-    "temperature": 0.2
-  }'
-
-> collect output
-  curl -sN http://localhost:8000/chat/stream \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {
-        "role": "user",
-        "content": "Ответь: зачем нужен streaming?"
-      }
-    ],
-    "temperature": 0.2
-  }' | python3 -c 'import sys
-for line in sys.stdin:
-    if line.startswith("data: "):
-        text = line[6:].rstrip("\n")
-        if text != "{}":
-            print(text, end="", flush=True)
-print()'
-
-
-uv run python scripts/stream_chat.py "Ответь: зачем нужен streaming?"
-
-
-### Задание 5 из 6
-curl http://localhost:8000/chat \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {
-        "role": "user",
-        "content": "Ответь одним коротким абзацем: зачем нужен streaming?"
-      }
-    ],
-    "temperature": 0.2
-  }'
-
-  curl -N http://localhost:8000/chat/stream \
   -H "Content-Type: application/json" \
   -d '{
     "messages": [
@@ -258,6 +199,9 @@ Grafana автоматически подключает Prometheus как dataso
 Сервис публикует стандартные HTTP-метрики и собственные метрики: `ai_request_latency_seconds{endpoint}`, `llm_token_usage_total{model,endpoint}`, `agent_tool_calls_total{tool}` и `booking_service_errors_total{error_type}`. Дополнительные `ai_*` метрики используются для запросов к LLM и booking-service и отображаются на дашборде. Метрики сервиса доступны на `http://localhost:8000/metrics`.
 
 Метрики: `http://localhost:9090/targets` в папке `ai-service`.
+
+### HTTP-логи
+Для каждого HTTP-запроса сервис пишет событие `http_request_completed` в JSON Lines: в stdout и `logs/app.jsonl`. Запись содержит timestamp, уровень, метод, шаблон маршрута, HTTP-статус, длительность, модель, токены и категорию/безопасное описание ошибки. Тела запросов, query-параметры, API-ключи, URL подключения к модели и содержимое `.env` не записываются; access-логи Uvicorn отключены. Если модель не использовалась или провайдер не вернул token usage, поля токенов остаются `null`.
 
 
 #### Панели

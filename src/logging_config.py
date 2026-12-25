@@ -1,7 +1,19 @@
 import logging
 from pathlib import Path
+from typing import Any
 
 import structlog
+
+
+def uppercase_level(
+    _: Any,
+    __: str,
+    event_dict: dict[str, Any],
+) -> dict[str, Any]:
+    level = event_dict.get("level")
+    if isinstance(level, str):
+        event_dict["level"] = level.upper()
+    return event_dict
 
 
 def configure_logging(
@@ -22,6 +34,7 @@ def configure_logging(
         structlog.stdlib.add_log_level,
         structlog.stdlib.add_logger_name,
         structlog.processors.TimeStamper(fmt="iso", utc=True),
+        uppercase_level,
     ]
 
     structlog.configure(
@@ -62,4 +75,6 @@ def configure_logging(
         handler.close()
     root_logger.handlers = [console_handler, file_handler]
     root_logger.setLevel(logging.INFO)
+    for logger_name in ("uvicorn.access", "httpx", "httpx2", "httpcore"):
+        logging.getLogger(logger_name).disabled = True
     

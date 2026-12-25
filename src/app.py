@@ -1,60 +1,46 @@
+import asyncio
 import json
 import logging
 import re
 import time
-
-from collections.abc import AsyncIterator, Awaitable, Callable
-
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Annotated, Literal
+from pathlib import Path
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.sse import EventSourceResponse, format_sse_event
-
-from openai import OpenAIError
-from pydantic import BaseModel, Field
-from src.settings import Settings, get_settings
-
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-
-from slowapi import _rate_limit_exceeded_handler
-from slowapi.errors import RateLimitExceeded
-
-from src.llm_client import LLMClient
-from src.batch_processor import BatchProcessor
-from src.rate_limit import (
-    get_chat_rate_limit,
-    get_limiter,
-    rate_limit_exceeded_handler,
-)
-
-import asyncio
-from pathlib import Path
-
-from typing import Annotated, Any, Literal
-from src.agents import AgentResult, BookingServiceError, SimpleReActAgent
-
-import structlog
 from openai import (
     APITimeoutError,
     BadRequestError,
     OpenAIError,
     RateLimitError,
 )
-from starlette.responses import Response
-from src.logging_config import configure_logging
-
+from pydantic import BaseModel, Field
 from prometheus_fastapi_instrumentator import Instrumentator, metrics
-from src.metrics import observe_ai_metrics
-from src.metrics import observe_llm_tokens
+from slowapi.errors import RateLimitExceeded
+from src.agents import AgentResult, BookingServiceError, SimpleReActAgent
+from src.batch_processor import BatchProcessor
+from src.http_request_logging import (
+    HTTPRequestLoggingMiddleware,
+    record_request_error,
+    record_request_llm_usage,
+    record_request_model,
+)
+from src.llm_client import LLMClient
+from src.logging_config import configure_logging
+from src.metrics import observe_ai_metrics, observe_llm_tokens
+from src.rate_limit import (
+    get_chat_rate_limit,
+    get_limiter,
+    rate_limit_exceeded_handler,
+)
+from src.settings import Settings, get_settings
 
 
 configure_logging()
 # Старый логер, не трогаем
 logger = logging.getLogger(__name__)
-# Добавим новый, для обработки 
-request_logger = structlog.get_logger("http")
 
 MAX_BUDGET_PATTERN = re.compile(
     r"(?:бюджет(?:а|ом|е)?(?:\s+(?:до|не\s+более))?|не\s+дороже)"
@@ -182,8 +168,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await app.state.batch_processor.start()
 
     logger.info("сервис запущен")
-    logger.info("base_url: %s", settings.base_url)
-    logger.info("default_model: %s", settings.default_model)
     logger.info("max_tokens: %d", settings.max_tokens)
     logger.info("max_concurrent_requests: %d", settings.max_concurrent_requests)
     
@@ -204,64 +188,13 @@ app.add_exception_handler(
 ) 
 
 
-@app.middleware("http")
-async def log_http_request(
-    request: Request,
-    call_next: Callable[[Request], Awaitable[Response]],
-) -> Response:
-    """Записывает итог обработки HTTP-запроса в структурированный лог.
-
-    Args:
-        request: Входящий HTTP-запрос.
-        call_next: Функция передачи запроса обработчику.
-
-    Returns:
-        HTTP-ответ приложения.
-    """
-
-    started_at = time.perf_counter()  # для замера latency
-
-    response: Response | None = None
-    request.state.model = None
-    request.state.generation_speed = None
-    request.state.prompt_tokens = None
-    request.state.completion_tokens = None
-    request.state.total_tokens = None
-    request.state.error_type = None
-
-    try:
-        # Вызов обработчика
-        response = await call_next(request)
-        return response
-    finally:
-        latency_ms = (time.perf_counter() - started_at) * 1000
-        status_code = response.status_code if response is not None else 500
-        error_type = request.state.error_type
-        if error_type is None and status_code == 429:
-            error_type = "rate_limit"
-
-        route = request.scope.get("route")
-        endpoint = getattr(route, "path", request.url.path)
-        request_logger.info(
-            "http_request_completed",
-            endpoint=endpoint,
-            latency_ms=round(latency_ms, 2),
-            model=request.state.model,
-            generation_speed=request.state.generation_speed,
-            prompt_tokens=request.state.prompt_tokens,
-            completion_tokens=request.state.completion_tokens,
-            total_tokens=request.state.total_tokens,
-            status_code=status_code,
-            error_type=error_type,
-        ) 
-
-
 instrumentator = Instrumentator(
     excluded_handlers=["/metrics"],
 )
 instrumentator.add(metrics.default())
 instrumentator.add(observe_ai_metrics())
-instrumentator.instrument(app).expose(app) 
+instrumentator.instrument(app).expose(app)
+app.add_middleware(HTTPRequestLoggingMiddleware)
 
 
 # Запрос пользователя
@@ -344,6 +277,7 @@ async def chat_stream(
         first_token_at: float | None = None
 
         try:
+            record_request_model(payload.model or settings.default_model)
             stream = await llm_client.create_chat_completion(
                 metric_endpoint="/chat/stream",
                 model=payload.model or settings.default_model,
@@ -363,6 +297,12 @@ async def chat_stream(
                         payload.model or settings.default_model,
                         total_tokens,
                         "/chat/stream",
+                    )
+                    record_request_llm_usage(
+                        payload.model or settings.default_model,
+                        getattr(usage, "prompt_tokens", None),
+                        getattr(usage, "completion_tokens", None),
+                        total_tokens,
                     )
 
                 if not chunk.choices:
@@ -391,6 +331,10 @@ async def chat_stream(
             yield format_sse_event(event="done", data_str=payload)
 
         except OpenAIError as exc:
+            record_request_error(
+                classify_openai_error(exc) or "llm_error",
+                "LLM request failed",
+            )
             payload = json.dumps(
                 {"detail": str(exc)},
                 ensure_ascii=False,
@@ -413,7 +357,9 @@ async def chat_batch(
         BatchProcessor,
         Depends(get_batch_processor),
     ],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> ChatResponse:
+    record_request_model(payload.model or settings.default_model)
     try:
         started_at = time.perf_counter()
         result = await batch_processor.submit(
@@ -435,12 +381,17 @@ async def chat_batch(
         )
 
     except OpenAIError as exc:
+        record_request_error(
+            classify_openai_error(exc) or "llm_error",
+            "LLM request failed",
+        )
         raise HTTPException(
             status_code=502,
             detail=f"OpenAI API error: {exc}",
         )
 
     except Exception:
+        record_request_error("internal_error", "Internal server error")
         raise HTTPException(
             status_code=500,
             detail="Internal server error",
@@ -482,6 +433,10 @@ async def agent_chat(
             payload.message,
         )
     except BookingServiceError as exc:
+        record_request_error(
+            "booking_service_error",
+            "Booking service rejected the request",
+        )
         raise HTTPException(
             status_code=exc.status_code,
             detail=str(exc),
@@ -511,9 +466,8 @@ async def chat(
     llm_client: Annotated[LLMClient, Depends(get_llm_client)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> ChatResponse:
-    # Добавили: заранее сохраняем запрошенную модель
     requested_model = payload.model or settings.default_model
-    request.state.model = requested_model
+    record_request_model(requested_model)
 
     try:
         started_at = time.perf_counter()
@@ -526,43 +480,16 @@ async def chat(
         )
         latency_ms = (time.perf_counter() - started_at) * 1000
 
-        # Добавили: провайдер может вернуть фактическую версию модели
-        response_model = getattr(response, "model", None)
-        if response_model is not None:
-            request.state.model = response_model
-
-        # Добавили: рассчитываем completion_tokens
-        completion_tokens = 0
-        if response.usage is not None:
-            request.state.prompt_tokens = getattr(
-                response.usage,
-                "prompt_tokens",
-                None,
-            )
-            completion_tokens = (
-                getattr(response.usage, "completion_tokens", 0) or 0
-            )
-            request.state.completion_tokens = completion_tokens
-            request.state.total_tokens = getattr(
-                response.usage,
-                "total_tokens",
-                None,
-            )
-        # Добавили: рассчитываем приблизительную скорость генерации
-        if completion_tokens > 0 and latency_ms > 0:
-            request.state.generation_speed = round(
-                completion_tokens / (latency_ms / 1000),
-                2,
-            )
-
-        # Добавили: классифицируем нарушение ожидаемого формата
         try:
             message = response.choices[0].message
             content = message.content or ""
             if not isinstance(content, str):
                 raise TypeError("content должен быть строкой")
         except (AttributeError, IndexError, TypeError):
-            request.state.error_type = "invalid_response"
+            record_request_error(
+                "invalid_response",
+                "LLM returned an invalid response",
+            )
             raise HTTPException(
                 status_code=502,
                 detail="Invalid response from model",
@@ -583,14 +510,15 @@ async def chat(
         )
 
     except OpenAIError as exc:
-        # Добавили: сохраняем категорию ошибки для middleware
-        request.state.error_type = classify_openai_error(exc)
+        record_request_error(
+            classify_openai_error(exc) or "llm_error",
+            "LLM request failed",
+        )
         raise HTTPException(
             status_code=502,
             detail=f"OpenAI API error: {exc}",
         )
     except HTTPException:
-        # Добавили: не заменяем уже классифицированную ошибку
         raise
     except Exception:
         raise HTTPException(
