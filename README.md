@@ -73,7 +73,17 @@ curl http://localhost:8000/chat \
 
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
-  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Выведи список рейсов из Шереметьево в Пулково за 2026-10-10 "}'
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Выведи список рейсов из Шереметьево в Пулково за 2026-10-10"}'
+
+--
+> Make Booking
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Забронируй рейс U6-1360 на 2026-10-10"}'
+
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"покажи список бронирований"}'
 
 
 --------------------------------------------------------------

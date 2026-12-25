@@ -12,6 +12,7 @@ wheels/
 /logs
 
 .DS_Store
+sav
 
 agent-cli
 booking-service

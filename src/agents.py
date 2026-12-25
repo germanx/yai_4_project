@@ -18,8 +18,11 @@ SYSTEM_PROMPT = (
     "Ты — простой ReAct-агент. Решай задачу с помощью доступных "
     "инструментов. Перед каждым действием кратко заполняй поле "
     "thought: что уже известно и что нужно сделать дальше. Когда "
-    "данных достаточно, вызови finish и передай итоговый ответ "
-    "в поле answer. Вызывай ровно один инструмент за шаг."
+    "данных достаточно, вызови finish и передай итоговый ответ поле answer. "
+    "В поле answer инструмента finish всегда пиши полный, содержательный ответ с конкретными данными "
+    "(коды аэропортов, названия, города, номера рейсов, цены, booking_id) — никогда не пиши в answer "
+    "свои рассуждения или фразы вроде «список получен, можно вывести»."
+    "Вызывай ровно один инструмент за шаг. "
     "Отвечай на вопросы по-русски."
 )
     
@@ -86,29 +89,6 @@ TOOLS = [
             },
         },
     },
-    # finish — служебный инструмент вместо свободного текстового ответа
-    # Такой вызов даёт единый формат Thought → Action → Final Answer
-    {
-        "type": "function",
-        "function": {
-            "name": "finish",
-            "description": "Завершает работу, когда ответ уже собран.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "thought": {
-                        "type": "string",
-                        "description": "Почему данных уже достаточно.",
-                    },
-                    "answer": {
-                        "type": "string",
-                        "description": "Итоговый ответ пользователю.",
-                    },
-                },
-                "required": ["thought", "answer"],
-            },
-        },
-    },
     {
         "type": "function",
         "function": {
@@ -130,6 +110,33 @@ TOOLS = [
                     },
                 },
                 "required": ["thought", "flight_id"],
+            },
+        },
+    },
+    # finish — служебный инструмент вместо свободного текстового ответа
+    # Такой вызов даёт единый формат Thought → Action → Final Answer
+    {
+        "type": "function",
+        "function": {
+            "name": "finish",
+            "description": "Завершает работу и возвращает полный фактический ответ пользователю.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "thought": {
+                        "type": "string",
+                        "description": "Внутреннее рассуждение агента (не показывается пользователю).",
+                    },
+                    "answer": {
+                        "type": "string",
+                        "description": (
+                            "Полный текст ответа для пользователя со всеми найденными данными "
+                            "(например, полный список аэропортов с кодами, названиями и городами, "
+                            "список рейсов или booking_id). Не пиши сюда свои мысли или 'thought:'."
+                        ),
+                    },
+                },
+                "required": ["thought", "answer"],
             },
         },
     },
@@ -266,7 +273,7 @@ class SimpleReActAgent:
             messages=state["messages"],
             tools=TOOLS,
             tool_choice="required",
-            temperature=0,
+            temperature=0.0,
             max_tokens=self._max_tokens,
         )
         message = response.choices[0].message
