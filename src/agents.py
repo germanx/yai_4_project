@@ -100,6 +100,7 @@ SYSTEM_PROMPT = (
     "пользователем или получены из результатов предыдущих инструментов. Ничего не додумывай. "
     "Если данных не хватает, не вызывай инструмент: заверши ход через finish и задай "
     "пользователю конкретный уточняющий вопрос. "
+    "Если переданы сохранённые предпочтения пользователя, обязательно применяй их при поиске рейсов. "
     "Коды аэропортов вылета и прилёта можно найти по коду рейса. "
     "После успешного вызова create_booking ОБЯЗАТЕЛЬНО укажи в итоговом ответе (поле answer инструмента finish) "
     "идентификатор созданного бронирования (booking_id), полученный из ответа инструмента. "
@@ -461,6 +462,7 @@ class AgentState(TypedDict):
     # Непустой final_answer служит сигналом для завершения графа
     final_answer: str | None
     user_id: str
+    preferences: dict[str, Any]
 
 
 class SimpleReActAgent:
@@ -523,6 +525,7 @@ class SimpleReActAgent:
         message: str,
         user_id: str,
         history: list[dict[str, Any]] | None = None,
+        preferences: dict[str, Any] | None = None,
     ) -> AgentResult:
         """Выполняет ход и возвращает обновлённую историю."""
         # копия защищает переданный список от изменения внутри агента
@@ -543,6 +546,7 @@ class SimpleReActAgent:
                 "steps": 0,
                 "max_steps": self._max_steps,
                 "user_id": user_id,
+                "preferences": preferences or {},
                 "final_answer": None,
             }
         )
@@ -623,12 +627,27 @@ class SimpleReActAgent:
                     # Остальные имена разрешаются через реестр экземпляра
                     if name in {"create_booking", "user_bookings", "cancel_booking"}:
                         arguments["user_id"] = state["user_id"]
+                    if name == "flight_list" and state["preferences"].get(
+                        "direct_only"
+                    ):
+                        arguments["direct_only"] = True
 
                     function = self._tool_functions[name]
                     result = function(**arguments)
                     if inspect.isawaitable(result):
                         observation = await result
                     else:
+                        observation = result
+                    max_budget = state["preferences"].get("max_budget")
+                    if name == "flight_list" and isinstance(result, list):
+                        if isinstance(max_budget, (int, float)):
+                            result = [
+                                flight
+                                for flight in result
+                                if isinstance(flight, dict)
+                                and isinstance(flight.get("price"), (int, float))
+                                and flight["price"] <= max_budget
+                            ]
                         observation = result
             except BookingServiceError:
                 raise

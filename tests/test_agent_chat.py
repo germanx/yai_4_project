@@ -505,7 +505,7 @@ def test_views_and_cancels_a_booking(
     assert bookings[0]["status"] == "cancelled"
 
 
-def test_preserves_preferences_in_session_history(
+def test_preserves_preferences_across_sessions_for_same_user(
     monkeypatch: pytest.MonkeyPatch,
     booking_app: Any,
 ) -> None:
@@ -515,12 +515,17 @@ def test_preserves_preferences_in_session_history(
         history_text = " ".join(message.get("content") or "" for message in messages)
         preference = (
             "Учту предпочтение: только прямые рейсы."
-            if "Предпочитаю прямые рейсы" in history_text
+            if '"direct_only": true' in history_text
             else "Предпочтение не найдено."
         )
         return finish(preference)
 
-    llm = ScriptedLLM([finish("Запомнил, что вы предпочитаете прямые рейсы."), answer_using_preference])
+    llm = ScriptedLLM(
+        [
+            finish("Запомнил, что вы предпочитаете прямые рейсы."),
+            answer_using_preference,
+        ]
+    )
     client = chat_client(monkeypatch, booking_app, llm)
 
     first = client.post(
@@ -535,17 +540,68 @@ def test_preserves_preferences_in_session_history(
         "/chat",
         json={
             "user_id": "user-pref",
-            "session_id": "session-pref",
+            "session_id": "session-pref-followup",
             "message": "Подбери мне рейс.",
         },
     )
 
     assert first.status_code == second.status_code == 200
     assert second.json()["answer"] == "Учту предпочтение: только прямые рейсы."
-    assert any(
-        "Предпочитаю прямые рейсы" in (message.get("content") or "")
-        for message in llm.messages_seen[1]
+    assert '"direct_only": true' in llm.messages_seen[1][-1]["content"]
+    assert "Предпочитаю прямые рейсы" not in llm.messages_seen[1][-1]["content"]
+
+
+def test_applies_saved_flight_preferences_in_new_session(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    def finish_with_flight_count(
+        messages: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any]]:
+        flights = json.loads(messages[-1]["content"])
+        return finish(f"Найдено рейсов: {len(flights)}")
+
+    llm = ScriptedLLM(
+        [
+            finish("Сохраню ваши предпочтения."),
+            (
+                "flight_list",
+                {
+                    "thought": "Найти подходящие рейсы.",
+                    "origin": "SVO",
+                    "destination": "KZN",
+                    "departure_date": "2026-10-10",
+                    "direct_only": False,
+                },
+            ),
+            finish_with_flight_count,
+        ]
     )
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    saved = client.post(
+        "/chat",
+        json={
+            "user_id": "user-preference-application",
+            "session_id": "session-preference-save",
+            "message": "Предпочитаю только прямые рейсы с бюджетом до 8000 рублей.",
+        },
+    )
+    searched = client.post(
+        "/chat",
+        json={
+            "user_id": "user-preference-application",
+            "session_id": "session-preference-search",
+            "message": "Найди рейсы из SVO в KZN на 2026-10-10.",
+        },
+    )
+    flights = json.loads(llm.messages_seen[2][-1]["content"])
+
+    assert saved.status_code == searched.status_code == 200
+    assert searched.json()["answer"] == f"Найдено рейсов: {len(flights)}"
+    assert flights
+    assert all(flight["direct"] for flight in flights)
+    assert all(flight["price"] <= 8000 for flight in flights)
 
 
 def test_isolates_users_and_sessions() -> None:
@@ -581,7 +637,11 @@ def test_isolates_users_and_sessions() -> None:
     )
 
     async def run_dialogues() -> None:
-        await service.chat("alice", "shared-session", "ALICE_PRIVATE")
+        await service.chat(
+            "alice",
+            "shared-session",
+            "Предпочитаю только прямые рейсы ALICE_PRIVATE",
+        )
         await service.chat("bob", "shared-session", "BOB_PRIVATE")
         await service.chat("alice", "other-session", "ALICE_OTHER_SESSION")
         await service.chat("alice", "shared-session", "ALICE_CONTINUED")
@@ -592,7 +652,9 @@ def test_isolates_users_and_sessions() -> None:
     alice_other_context = llm.messages_seen[2]
     alice_continued_context = llm.messages_seen[3]
     assert all("ALICE_PRIVATE" not in str(message) for message in bob_context)
+    assert all("direct_only" not in str(message) for message in bob_context)
     assert all("ALICE_PRIVATE" not in str(message) for message in alice_other_context)
+    assert any('"direct_only": true' in str(message) for message in alice_other_context)
     assert any("ALICE_PRIVATE" in str(message) for message in alice_continued_context)
 
 

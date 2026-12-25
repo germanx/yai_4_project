@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import time
 
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -54,6 +55,36 @@ logger = logging.getLogger(__name__)
 # Добавим новый, для обработки 
 request_logger = structlog.get_logger("http")
 
+MAX_BUDGET_PATTERN = re.compile(
+    r"(?:бюджет(?:\s+(?:до|не\s+более))?|не\s+дороже)"
+    r"\s*[:\-]?\s*(\d[\d \u00a0]*)",
+    re.IGNORECASE,
+)
+
+
+def update_user_preferences(
+    preferences: dict[str, Any],
+    message: str,
+) -> None:
+    normalized_message = message.casefold()
+
+    if (
+        re.search(r"\bтолько\s+прям\w*", normalized_message)
+        or re.search(r"\bбез\s+пересад\w*", normalized_message)
+        or re.search(r"\bпредпочитаю\s+прям\w*", normalized_message)
+    ):
+        preferences["direct_only"] = True
+    elif (
+        re.search(r"\bможно\s+(?:с\s+)?пересад\w*", normalized_message)
+        or re.search(r"\bне\s+только\s+прям\w*", normalized_message)
+    ):
+        preferences["direct_only"] = False
+
+    budget_match = MAX_BUDGET_PATTERN.search(normalized_message)
+    if budget_match:
+        budget = int(re.sub(r"\D", "", budget_match.group(1)))
+        preferences["max_budget"] = budget
+
 
 class AgentChatService:
     """
@@ -62,8 +93,9 @@ class AgentChatService:
     """
     def __init__(self, agent: SimpleReActAgent) -> None:
         self._agent = agent
-        # Словарь `session_id` -> история сообщений
+        # Истории привязаны к пользователю и сессии, предпочтения — только к пользователю.
         self._histories: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self._preferences: dict[str, dict[str, Any]] = {}
         # Блокировка изолирована одновременно по пользователю и сессии.
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
 
@@ -81,10 +113,25 @@ class AgentChatService:
 
         async with lock:
             history = self._histories.get(session_key)
+            preferences = self._preferences.setdefault(user_id, {})
+            update_user_preferences(preferences, message)
+            user_message = f"[user_id: {user_id}] {message}"
+            if preferences:
+                preference_context = json.dumps(
+                    preferences,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                user_message += (
+                    "\n[Сохранённые предпочтения пользователя: "
+                    f"{preference_context}]"
+                )
+
             result = await self._agent.run(
-                f"[user_id: {user_id}] {message}",
+                user_message,
                 user_id=user_id,
                 history=history,
+                preferences=dict(preferences),
             )
             self._histories[session_key] = result.messages
 
