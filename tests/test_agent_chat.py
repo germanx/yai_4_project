@@ -423,17 +423,8 @@ def test_reports_booking_service_error_without_real_llm(
     def unavailable(_: httpx.Request) -> httpx.Response:
         return httpx.Response(503, json={"detail": "temporarily unavailable"})
 
-    def finish_with_error(
-        messages: list[dict[str, Any]],
-    ) -> tuple[str, dict[str, Any]]:
-        observation = messages[-1]["content"]
-        return finish(f"Сервис бронирований недоступен: {'503' in observation}")
-
     llm = ScriptedLLM(
-        [
-            ("airport_list", {"thought": "Получить данные."}),
-            finish_with_error,
-        ]
+        [("airport_list", {"thought": "Получить данные."})]
     )
     client = chat_client(
         monkeypatch,
@@ -451,9 +442,79 @@ def test_reports_booking_service_error_without_real_llm(
         },
     )
 
-    assert response.status_code == 200
-    assert response.json()["answer"] == "Сервис бронирований недоступен: True"
-    assert llm.messages_seen[1][-1]["content"].find("503") >= 0
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Сервис бронирований временно недоступен (HTTP 503)."
+    }
+    assert len(llm.messages_seen) == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("user_id", "пользователь"),
+        ("session_id", "x" * 65),
+        ("message", ""),
+    ],
+)
+def test_invalid_chat_request_returns_descriptive_422(
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: str,
+) -> None:
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_agent_chat_service,
+        lambda: None,
+    )
+    payload = {
+        "user_id": "user-42",
+        "session_id": "session-42",
+        "message": "Привет",
+    }
+    payload[field] = value
+
+    response = TestClient(app).post("/chat", json=payload)
+
+    assert response.status_code == 422
+    assert any(field in str(error["loc"]) for error in response.json()["detail"])
+
+
+def test_preserves_actionable_booking_service_4xx_error(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    def conflict(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(409, json={"detail": "No seats available"})
+
+    llm = ScriptedLLM(
+        [
+            (
+                "create_booking",
+                {"thought": "Забронировать рейс.", "flight_id": "SU-100"},
+            )
+        ]
+    )
+    client = chat_client(
+        monkeypatch,
+        booking_app,
+        llm,
+        booking_handler=conflict,
+    )
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-conflict",
+            "session_id": "session-conflict",
+            "message": "Забронируй рейс.",
+        },
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "Ошибка сервиса бронирований (HTTP 409): No seats available."
+    }
 
 
 def test_rate_limits_agent_chat(

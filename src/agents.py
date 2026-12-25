@@ -12,6 +12,48 @@ import httpx
 from src.llm_client import LLMClient
 from src.settings import Settings
 
+
+class BookingServiceError(RuntimeError):
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+
+
+def booking_service_error(
+    action: str,
+    error: httpx.HTTPError,
+) -> BookingServiceError:
+    if isinstance(error, httpx.TimeoutException):
+        return BookingServiceError(
+            504,
+            f"Таймаут при обращении к сервису бронирований: {action}.",
+        )
+
+    if isinstance(error, httpx.HTTPStatusError):
+        status_code = error.response.status_code
+        if status_code >= 500:
+            return BookingServiceError(
+                503,
+                f"Сервис бронирований временно недоступен (HTTP {status_code}).",
+            )
+
+        try:
+            payload = error.response.json()
+        except ValueError:
+            payload = {}
+        detail = payload.get("detail") if isinstance(payload, dict) else None
+        description = str(detail) if detail else "запрос отклонён"
+        return BookingServiceError(
+            status_code,
+            f"Ошибка сервиса бронирований (HTTP {status_code}): {description}.",
+        )
+
+    return BookingServiceError(
+        503,
+        f"Не удалось связаться с сервисом бронирований: {action}.",
+    )
+
+
 # Системный промпт задаёт протокол ReAct для каждого шага графа
 # thought хранит явное рассуждение, а finish завершает цикл
 SYSTEM_PROMPT = (
@@ -368,6 +410,8 @@ class SimpleReActAgent:
                         observation = await result
                     else:
                         observation = result
+            except BookingServiceError:
+                raise
             except (KeyError, TypeError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
                 # Ошибка инструмента становится наблюдением, а не роняет граф
                 thought = ""
@@ -461,7 +505,7 @@ class SimpleReActAgent:
                 response.raise_for_status()
                 return response.json()
         except httpx.HTTPError as e:
-            raise RuntimeError(f"Ошибка при запросе к booking-service: {e}") from e
+            raise booking_service_error("получение списка аэропортов", e) from e
 
     async def _flight_list(
         self,
@@ -490,7 +534,7 @@ class SimpleReActAgent:
                 response.raise_for_status()
                 return response.json()
         except httpx.HTTPError as e:
-            raise RuntimeError(f"Ошибка при запросе к booking-service: {e}") from e
+            raise booking_service_error("поиск рейсов", e) from e
 
     async def _create_booking(
         self,
@@ -511,7 +555,7 @@ class SimpleReActAgent:
                 response.raise_for_status()
                 return response.json()
         except httpx.HTTPError as e:
-            raise RuntimeError(f"Ошибка при создании бронирования в booking-service: {e}") from e
+            raise booking_service_error("создание бронирования", e) from e
 
     async def _user_bookings(self, user_id: str) -> list[dict[str, Any]]:
         """Получает список бронирований указанного пользователя."""
@@ -523,7 +567,7 @@ class SimpleReActAgent:
                 response.raise_for_status()
                 return response.json()
         except httpx.HTTPError as e:
-            raise RuntimeError(f"Ошибка при получении бронирований из booking-service: {e}") from e
+            raise booking_service_error("получение списка бронирований", e) from e
 
     async def _cancel_booking(
         self,
@@ -546,7 +590,7 @@ class SimpleReActAgent:
                     return f"Бронирование {booking_id} успешно отменено."
                 return response.json()
         except httpx.HTTPError as e:
-            raise RuntimeError(f"Ошибка при отмене бронирования в booking-service: {e}") from e
+            raise booking_service_error("отмена бронирования", e) from e
         
 
 async def main() -> None:

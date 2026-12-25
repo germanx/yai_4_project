@@ -32,7 +32,7 @@ import asyncio
 from pathlib import Path
 
 from typing import Annotated, Any, Literal
-from src.agents import AgentResult, SimpleReActAgent
+from src.agents import AgentResult, BookingServiceError, SimpleReActAgent
 
 import structlog
 from openai import (
@@ -395,11 +395,17 @@ async def agent_chat(
         Depends(get_agent_chat_service),
     ],
 ) -> AgentChatResponse:
-    result = await service.chat(
-        payload.user_id,
-        payload.session_id,
-        payload.message,
-    )
+    try:
+        result = await service.chat(
+            payload.user_id,
+            payload.session_id,
+            payload.message,
+        )
+    except BookingServiceError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=str(exc),
+        ) from exc
     return AgentChatResponse(answer=result.answer)
 
 
