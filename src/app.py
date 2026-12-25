@@ -11,7 +11,7 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.sse import EventSourceResponse, format_sse_event
 
-from openai import AsyncOpenAI, OpenAIError
+from openai import OpenAIError
 from pydantic import BaseModel, Field
 from src.settings import Settings, get_settings
 
@@ -446,10 +446,6 @@ def health(
         "status": "ok",
         "model": settings.default_model,
     }
-
-
-def get_openai_client(request: Request) -> AsyncOpenAI:
-    return app.state.openai_client 
 
 
 def get_agent_chat_service(

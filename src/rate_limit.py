@@ -28,7 +28,8 @@ def rate_limit_exceeded_handler(
         status_code=429,
         content={
             "detail": (
-                f"Rate limit exceeded. Retry in {retry_after} seconds."
+                f"Превышен лимит запросов. Повторите попытку через "
+                f"{retry_after} секунд."
             ),
         },
         headers={"Retry-After": str(retry_after)},

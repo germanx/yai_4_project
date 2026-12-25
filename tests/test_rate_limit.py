@@ -68,7 +68,7 @@ def test_rate_limit_rejects_requests_after_tenth(
     for response in responses[10:]:
         assert response.headers["Retry-After"] == "60"
         assert response.json() == {
-            "detail": "Rate limit exceeded. Retry in 60 seconds.",
+            "detail": "Превышен лимит запросов. Повторите попытку через 60 секунд.",
         }
 
 
