@@ -10,7 +10,11 @@ from fastapi.testclient import TestClient
 from pydantic_settings import SettingsConfigDict
 
 from booking_service.app import create_app as create_booking_app
-from src.agents import SimpleReActAgent
+from src.agents import (
+    SimpleReActAgent,
+    confirms_booking_offer,
+    explicitly_requests_booking,
+)
 from src.app import AgentChatService, app, get_agent_chat_service
 from src.rate_limit import get_limiter
 from src.settings import Settings, get_settings
@@ -269,7 +273,7 @@ def test_rejects_booking_id_not_returned_by_service(
     )
 
     assert response.status_code == 200
-    assert response.json()["answer"].startswith("Не могу подтвердить")
+    assert response.json()["answer"] == "Бронирования не найдены."
 
 
 def test_rejects_booking_status_that_conflicts_with_service(
@@ -300,7 +304,9 @@ def test_rejects_booking_status_that_conflicts_with_service(
     )
 
     assert response.status_code == 200
-    assert response.json()["answer"].startswith("Не могу подтвердить")
+    assert created["booking_id"] in response.json()["answer"]
+    assert "confirmed (подтверждено)" in response.json()["answer"]
+    assert "cancelled" not in response.json()["answer"]
 
 
 def test_searches_and_books_a_flight(
@@ -349,6 +355,167 @@ def test_searches_and_books_a_flight(
     assert "confirmed (подтверждено)" in response.json()["answer"]
 
 
+def test_bare_buy_command_books_selected_flight_and_lists_booking(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    llm = ScriptedLLM(
+        [
+            (
+                "flight_list",
+                {
+                    "thought": "Найти рейсы на явно указанную дату.",
+                    "origin": "SVO",
+                    "destination": "KZN",
+                    "departure_date": "2026-10-10",
+                    "direct_only": True,
+                },
+            ),
+            finish("Какой рейс вы хотели бы выбрать?"),
+            finish("Вы выбрали рейс."),
+            (
+                "create_booking",
+                {"thought": "Пользователь попросил купить выбранный рейс.", "flight_id": "SU-100"},
+            ),
+            finish("Готово"),
+            ("user_bookings", {"thought": "Показать актуальные бронирования."}),
+            finish("У вас нет активных бронирований."),
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+    user_id = "user-buy-selected-flight"
+    session_id = "session-buy-selected-flight"
+
+    search = client.post(
+        "/chat",
+        json={
+            "user_id": user_id,
+            "session_id": session_id,
+            "message": "Найди рейс из SVO в KZN на 2026-10-10, только прямой.",
+        },
+    )
+    select = client.post(
+        "/chat",
+        json={
+            "user_id": user_id,
+            "session_id": session_id,
+            "message": "SU-100",
+        },
+    )
+    purchase = client.post(
+        "/chat",
+        json={"user_id": user_id, "session_id": session_id, "message": "купить"},
+    )
+    bookings = client.post(
+        "/chat",
+        json={
+            "user_id": user_id,
+            "session_id": session_id,
+            "message": "покажи список бронирований",
+        },
+    )
+
+    assert search.status_code == select.status_code == purchase.status_code == 200
+    assert bookings.status_code == 200
+    booking_id = "booking-001"
+    assert booking_id in purchase.json()["answer"]
+    assert "confirmed (подтверждено)" in purchase.json()["answer"]
+    assert booking_id in bookings.json()["answer"]
+    assert "SU-100" in bookings.json()["answer"]
+    assert "confirmed (подтверждено)" in bookings.json()["answer"]
+
+
+def test_yes_after_booking_offer_creates_booking_from_service_result(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    llm = ScriptedLLM(
+        [
+            (
+                "flight_list",
+                {
+                    "thought": "Найти подходящий рейс.",
+                    "origin": "SVO",
+                    "destination": "KZN",
+                    "departure_date": "2026-10-10",
+                    "direct_only": True,
+                },
+            ),
+            finish(
+                "Хотите ли вы забронировать этот рейс? "
+                "Пожалуйста, подтвердите согласие."
+            ),
+            (
+                "create_booking",
+                {"thought": "Пользователь подтвердил бронирование.", "flight_id": "SU-100"},
+            ),
+            finish(
+                "Бронирование SU-100 успешно создано, цена 7500 рублей, "
+                "номер booking-999999."
+            ),
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+    user_id = "user-yes-booking-offer"
+    session_id = "session-yes-booking-offer"
+
+    offer = client.post(
+        "/chat",
+        json={
+            "user_id": user_id,
+            "session_id": session_id,
+            "message": "Найди рейс из SVO в KZN на 2026-10-10, только прямой.",
+        },
+    )
+    confirmation = client.post(
+        "/chat",
+        json={
+            "user_id": user_id,
+            "session_id": session_id,
+            "message": "да",
+        },
+    )
+    with TestClient(booking_app) as booking_client:
+        bookings = booking_client.get(f"/users/{user_id}/bookings").json()
+
+    assert offer.status_code == confirmation.status_code == 200
+    assert len(bookings) == 1
+    assert bookings[0]["booking_id"] in confirmation.json()["answer"]
+    assert "booking-999999" not in confirmation.json()["answer"]
+    assert "SU-100" in confirmation.json()["answer"]
+    assert "confirmed (подтверждено)" in confirmation.json()["answer"]
+    assert "7500" not in confirmation.json()["answer"]
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("купить", True),
+        ("куплю", True),
+        ("покупаю билет", True),
+        ("не хочу купить", False),
+        ("не надо бронировать", False),
+    ],
+)
+def test_recognizes_explicit_booking_confirmation(
+    message: str,
+    expected: bool,
+) -> None:
+    assert explicitly_requests_booking(message) is expected
+
+
+def test_affirmative_booking_confirmation_requires_a_booking_offer() -> None:
+    history = [
+        {"role": "assistant", "content": "Хотите ли вы забронировать этот рейс?"},
+    ]
+    unrelated_history = [
+        {"role": "assistant", "content": "Какой рейс вы выберете?"},
+    ]
+
+    assert confirms_booking_offer("да", history)
+    assert not confirms_booking_offer("да", unrelated_history)
+
+
 def test_does_not_confirm_booking_without_service_result(
     monkeypatch: pytest.MonkeyPatch,
     booking_app: Any,
@@ -367,6 +534,64 @@ def test_does_not_confirm_booking_without_service_result(
 
     assert response.status_code == 200
     assert response.json()["answer"].startswith("Не могу подтвердить")
+
+
+def test_replaces_non_russian_characters_in_model_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    llm = ScriptedLLM([finish("Какой рейс вы会选择?")])
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-russian-answer",
+            "session_id": "session-russian-answer",
+            "message": "Подскажи, пожалуйста.",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == (
+        "Извините, не удалось сформулировать ответ по-русски. "
+        "Повторите, пожалуйста, запрос."
+    )
+    assert not any("\u4e00" <= character <= "\u9fff" for character in response.json()["answer"])
+
+
+def test_existing_booking_does_not_authorize_claiming_a_new_booking(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    user_id = "user-existing-booking"
+    with TestClient(booking_app) as booking_client:
+        existing = booking_client.post(
+            "/bookings",
+            json={"user_id": user_id, "flight_id": "SU-100"},
+        )
+    assert existing.status_code == 201
+
+    llm = ScriptedLLM(
+        [
+            ("user_bookings", {"thought": "Проверить бронирования."}),
+            finish("Бронирование успешно создано."),
+        ]
+    )
+    client = chat_client(monkeypatch, booking_app, llm)
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": user_id,
+            "session_id": "session-existing-booking",
+            "message": "Покажи мои бронирования.",
+        },
+    )
+
+    assert response.status_code == 200
+    assert existing.json()["booking_id"] in response.json()["answer"]
+    assert "confirmed (подтверждено)" in response.json()["answer"]
+    assert "создано" not in response.json()["answer"].casefold()
 
 
 def test_does_not_search_using_a_date_not_given_by_the_user(

@@ -86,7 +86,7 @@ uv sync
 uv run pytest -q
 ```
 
-> утилита для общения с агентом
+## Утилита для общения с агентом
 uvx --from ./agent-cli ai-flight-chat http://localhost:8000
 
 
@@ -94,7 +94,7 @@ uvx --from ./agent-cli ai-flight-chat http://localhost:8000
 
 `POST /chat` принимает поля `user_id`, `session_id` и `message`. Чтобы продолжить диалог, используйте ту же пару идентификаторов; для изоляции контекста другого пользователя задайте другой `user_id`.
 
-Для поиска рейсов укажите дату вылета: если её нет, ассистент сначала попросит уточнение и не будет выбирать дату самостоятельно. Поиск рейса или уточнение даты не создаёт бронь — для этого нужна явная просьба пользователя.
+Для поиска рейсов укажите дату вылета: если её нет, ассистент сначала попросит уточнение и не будет выбирать дату самостоятельно. Поиск рейса или уточнение даты не создаёт бронь — для этого нужна явная просьба пользователя. Короткое «да» считается согласием на бронирование только в ответ на прямой вопрос ассистента о брони.
 
 После успешного создания брони ответ содержит её идентификатор и подтверждённый сервисом статус. Список бронирований показывает идентификаторы и статусы из сервиса; после отмены чат сообщает статус `cancelled` (отменено).
 
@@ -131,17 +131,6 @@ curl -X POST http://localhost:8000/chat \
   }'
 ```
 
-search without date
-```bash
-curl http://localhost:8000/chat \
-  -H "Content-Type: application/json" \
-  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Найди рейс из Шереметьево в Казань"}'
-
-curl http://localhost:8000/chat \
-  -H "Content-Type: application/json" \
-  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"10 октября 2026 года, только прямой"}'
-```
-
 В следующем запросе используйте идентификатор рейса, полученный в ответе поиска:
 
 ```bash
@@ -162,31 +151,98 @@ curl http://localhost:8000/chat \
 
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
-  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"покажи список бронирований"}'
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169",
+  "message":"покажи список бронирований"}'
 
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
-  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Отмени бронирование booking-001"}'
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169",
+  "message":"Отмени бронирование booking-001"}'
+```
+
+search without date
+```bash
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169",
+  "message":"Найди рейс из Шереметьево в Казань"}'
+
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169",
+  "message":"10 октября 2026 года, только прямой"}'
 ```
 
 Booking & cancelation 2
 ```bash
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
-  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Забронируй рейс SU-100"}'
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169",
+  "message":"Забронируй рейс SU-100"}'
 
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
-  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Забронируй рейс SU-100 на 2026-10-10"}'
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169",
+  "message":"Забронируй рейс SU-100 на 2026-10-10"}'
 
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
-  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"покажи список бронирований"}'
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169",
+  "message":"покажи список бронирований"}'
 
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
   -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Отмени бронирование booking-001"}'
 ```
+
+
+### Пример взаимодействия с API:
+```
+Подключение к http://localhost:8000/chat
+Пользователь: user-5eb4b8897abe4cf3b2bf308f22ae555f
+Сессия: session-10241a3e3df843208a343ccb1886d962
+Для выхода введите /exit
+Вы: Найди рейс из Шереметьево в Казань
+Агент: Для поиска рейсов из Шереметьево (SVO) в Казань (KZN) мне нужна дата вылета. Пожалуйста, укажите дату вашего перелёта.
+Вы: 10 октября 2026 года, только прямой
+Агент: Я нашел два прямых рейса из Шереметьево (SVO) в Казань (KZN) на 10 октября 2026 года:
+
+**Вариант 1:**
+- Номер рейса: SU-100
+- Вылет: 09:00 из Шереметьево (SVO)
+- Прибытие: 10:35 в Казань (KZN)
+- Цена: 7500 руб.
+- Доступно мест: 8
+
+**Вариант 2:**
+- Номер рейса: SU-1000
+- Вылет: 06:00 из Шереметьево (SVO)
+- Прибытие: 07:35 в Казань (KZN)
+- Цена: 6800 руб.
+- Доступно мест: 14
+
+Какой рейс вас интересует? Если хотите забронировать, пожалуйста, укажите номер рейса или скажите «купить».
+Вы: Забронируй рейс SU-100
+Агент: Бронирование создано. Идентификатор: booking-001. Рейс: SU-100. Статус: confirmed (подтверждено).
+Вы: покажи список бронирований
+Агент: Бронирования:
+- booking-001 — рейс SU-100, статус: confirmed (подтверждено)
+Вы: Забронируй рейс SU-100 на 2026-10-10
+Ошибка 409: {"detail":"Ошибка сервиса бронирований: У вас уже есть активное бронирование на этот рейс."}
+Вы: Забронируй SU-1000
+Агент: Бронирование создано. Идентификатор: booking-002. Рейс: SU-1000. Статус: confirmed (подтверждено).
+Вы: покажи список бронирований
+Агент: Бронирования:
+- booking-001 — рейс SU-100, статус: confirmed (подтверждено)
+- booking-002 — рейс SU-1000, статус: confirmed (подтверждено)
+Вы: Отмени бронирование booking-001
+Агент: Бронирование booking-001 отменено. Статус: cancelled (отменено).
+Вы: покажи список бронирований 
+Агент: Бронирования:
+- booking-001 — рейс SU-100, статус: cancelled (отменено)
+- booking-002 — рейс SU-1000, статус: confirmed (подтверждено)
+```
+
 
 ## Мониторинг
 

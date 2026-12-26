@@ -125,14 +125,29 @@ BOOKING_REQUEST_PATTERN = re.compile(
     r"оформить\s+(?:бронь|бронирование)|"
     r"создай(?:те)?\s+бронирование|"
     r"создать\s+бронирование|"
-    r"купи(?:те)?\s+билет|купить\s+билет)\b",
+    r"купи(?:те)?(?:\s+билет)?|"
+    r"купить(?:\s+билет)?|"
+    r"куплю(?:\s+билет)?|"
+    r"покупаю(?:\s+билет)?)\b",
     re.IGNORECASE,
 )
 NEGATED_BOOKING_REQUEST_PATTERN = re.compile(
-    r"\b(?:не\s+(?:надо|нужно)\s+|не\s+|пока\s+не\s+)"
+    r"\b(?:не\s+(?:надо|нужно|хочу|собираюсь|планирую|буду)\s+|"
+    r"не\s+|пока\s+не\s+)"
     r"(?:забронируй|забронировать|оформи(?:те)?|оформить|"
-    r"создай(?:те)?|создать|купи(?:те)?|купить)\b",
+    r"создай(?:те)?|создать|купи(?:те)?|купить|куплю|покупаю)\b",
     re.IGNORECASE,
+)
+AFFIRMATIVE_CONFIRMATION_PATTERN = re.compile(
+    r"^(?:да|ага|подтверждаю|согласен|согласна|хорошо|ок|окей)[.! ]*$",
+    re.IGNORECASE,
+)
+BOOKING_CONFIRMATION_PROMPT_PATTERN = re.compile(
+    r"(?:хотите|подтвердите|желаете|согласны).{0,120}"
+    r"(?:заброниров\w*|бронирован\w*|брон[ья]|купить|покупк\w*|билет)|"
+    r"(?:заброниров\w*|бронирован\w*|брон[ья]|купить|покупк\w*|билет)"
+    r".{0,120}(?:\?|подтверд\w*)",
+    re.IGNORECASE | re.DOTALL,
 )
 
 
@@ -158,10 +173,35 @@ def extract_explicit_dates(messages: list[str]) -> set[str]:
 
 def explicitly_requests_booking(message: str) -> bool:
     for match in BOOKING_REQUEST_PATTERN.finditer(message):
-        preceding_text = message[max(0, match.start() - 30) : match.start()]
-        if not NEGATED_BOOKING_REQUEST_PATTERN.search(preceding_text):
+        if not NEGATED_BOOKING_REQUEST_PATTERN.search(message[: match.end()]):
             return True
     return False
+
+
+def confirms_booking_offer(message: str, history: list[dict[str, Any]]) -> bool:
+    normalized_message = re.sub(
+        r"^\[user_id:[^\]]+\]\s*",
+        "",
+        message.strip(),
+        flags=re.IGNORECASE,
+    )
+    if not AFFIRMATIVE_CONFIRMATION_PATTERN.fullmatch(normalized_message):
+        return False
+
+    last_assistant_message = next(
+        (
+            item.get("content")
+            for item in reversed(history)
+            if item.get("role") == "assistant"
+            and isinstance(item.get("content"), str)
+            and item["content"].strip()
+        ),
+        "",
+    )
+    return bool(
+        isinstance(last_assistant_message, str)
+        and BOOKING_CONFIRMATION_PROMPT_PATTERN.search(last_assistant_message)
+    )
 
 
 # Системный промпт задаёт протокол ReAct для каждого шага графа
@@ -177,7 +217,9 @@ SYSTEM_PROMPT = (
     "Перед поиском рейса обязательно получи от пользователя точную дату вылета; не выбирай дату сам "
     "и не используй дату, которой пользователь не называл. Если даты нет, уточни её до поиска. "
     "Вызывай create_booking только после явной просьбы пользователя забронировать или купить билет; "
-    "одного поиска рейса или уточнения его даты недостаточно для бронирования. "
+    "короткий ответ пользователя «купить», «куплю» или «покупаю» после выбора рейса также является "
+    "явной просьбой. Короткое «да» считается согласием только в ответ на последний вопрос агента "
+    "о бронировании. Одного поиска рейса или уточнения его даты недостаточно для бронирования. "
     "Если данных не хватает, не вызывай инструмент: заверши ход через finish и задай "
     "пользователю конкретный уточняющий вопрос. "
     "При поиске рейсов текущие явные условия пользователя важнее сохранённых предпочтений. "
@@ -370,6 +412,17 @@ UNVERIFIED_FACTS_ANSWER = (
     "Не могу подтвердить эти данные по результатам сервиса бронирований. "
     "Пожалуйста, повторите запрос."
 )
+NON_RUSSIAN_SCRIPT_PATTERN = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"
+)
+NON_RUSSIAN_ANSWER = (
+    "Извините, не удалось сформулировать ответ по-русски. "
+    "Повторите, пожалуйста, запрос."
+)
+
+
+def contains_non_russian_script(text: str) -> bool:
+    return NON_RUSSIAN_SCRIPT_PATTERN.search(text) is not None
 
 
 def include_fallback_flights(
@@ -446,8 +499,10 @@ STATUS_PATTERNS = {
 }
 BOOKING_SUCCESS_PATTERN = re.compile(
     r"\b(?:забронирован\w*|"
-    r"брон[ья]\s+(?:создан\w*|оформлен\w*|подтвержден\w*|подтверждён\w*)|"
-    r"бронировани\w*\s+(?:создан\w*|оформлен\w*|подтвержден\w*|подтверждён\w*))\b",
+    r"(?:брон[ья]|бронировани\w*|билет)\s+"
+    r"(?:успешно\s+)?(?:создан\w*|оформлен\w*)|"
+    r"(?:успешно\s+)?(?:создан\w*|оформлен\w*)\s+"
+    r"(?:брон[ья]|бронировани\w*|билет))\b",
     re.IGNORECASE,
 )
 NON_AIRPORT_CODES = {
@@ -467,6 +522,7 @@ def answer_is_grounded(answer: str, trace: list[AgentStep]) -> bool:
     airport_codes: set[str] = set()
     flight_ids: set[str] = set()
     booking_statuses: dict[str, set[str]] = {}
+    created_booking_ids: set[str] = set()
     prices: set[tuple[int, str]] = set()
 
     def collect(value: Any) -> None:
@@ -512,6 +568,13 @@ def answer_is_grounded(answer: str, trace: list[AgentStep]) -> bool:
 
     for step in trace:
         collect(step.observation)
+        if (
+            step.action == "create_booking"
+            and isinstance(step.observation, dict)
+            and isinstance(step.observation.get("booking_id"), str)
+            and step.observation.get("status") == "confirmed"
+        ):
+            created_booking_ids.add(step.observation["booking_id"].casefold())
         if (
             step.action == "cancel_booking"
             and isinstance(step.observation, str)
@@ -565,10 +628,15 @@ def answer_is_grounded(answer: str, trace: list[AgentStep]) -> bool:
         for status, pattern in STATUS_PATTERNS.items()
         if pattern.search(answer)
     }
-    if BOOKING_SUCCESS_PATTERN.search(answer) and not any(
-        "confirmed" in statuses for statuses in booking_statuses.values()
-    ):
-        return False
+    if BOOKING_SUCCESS_PATTERN.search(answer):
+        answer_booking_ids = {
+            booking_id.casefold()
+            for booking_id in BOOKING_ID_PATTERN.findall(answer)
+        }
+        if not created_booking_ids or (
+            answer_booking_ids and not answer_booking_ids <= created_booking_ids
+        ):
+            return False
     if answer_statuses:
         answer_booking_ids = {
             booking_id.lower()
@@ -647,17 +715,17 @@ def format_booking_result(answer: str, trace: list[AgentStep]) -> str:
             f"Статус: {booking_status_label(status)}."
         )
 
-    if answer.strip().casefold() in {"готово", "готово."}:
+    if booking_step.action == "create_booking":
+        if status != "confirmed":
+            return answer
+        flight_id = booking.get("flight_id")
+        flight_details = f" Рейс: {flight_id}." if isinstance(flight_id, str) else ""
         return (
-            f"Бронирование создано. Идентификатор: {booking_id}. "
-            f"Статус: {booking_status_label(status)}."
+            f"Бронирование создано. Идентификатор: {booking_id}."
+            f"{flight_details} Статус: {booking_status_label(status)}."
         )
-    additions = []
-    if booking_id.casefold() not in answer.casefold():
-        additions.append(f"Идентификатор бронирования: {booking_id}.")
-    if status.casefold() not in answer.casefold():
-        additions.append(f"Статус: {booking_status_label(status)}.")
-    return f"{answer.rstrip()} {' '.join(additions)}".strip()
+
+    return answer
 
 
 # Результат отделяет публичный ответ от истории и диагностического журнала
@@ -779,7 +847,8 @@ class SimpleReActAgent:
                     ]
                     + [message]
                 ),
-                "booking_requested": explicitly_requests_booking(message),
+                "booking_requested": explicitly_requests_booking(message)
+                or confirms_booking_offer(message, messages[:-1]),
                 "final_answer": None,
             }
         )
@@ -788,6 +857,12 @@ class SimpleReActAgent:
         if answer is None:
             # Запасная ветка нужна, если провайдер проигнорировал tool_choice
             answer = self._last_assistant_text(state["messages"])
+        if contains_non_russian_script(answer):
+            answer = NON_RUSSIAN_ANSWER
+            for message in reversed(state["messages"]):
+                if message.get("role") == "assistant" and message.get("content"):
+                    message["content"] = answer
+                    break
 
         return AgentResult(
             answer=answer,
@@ -837,20 +912,59 @@ class SimpleReActAgent:
                 if name == "finish":
                     # finish сохраняет финальный ответ и завершает ReAct-цикл
                     candidate_answer = str(arguments.get("answer", ""))
+                    current_trace = state["trace"] + trace
                     successful_creation = any(
                         step.action == "create_booking"
                         and isinstance(step.observation, dict)
                         and isinstance(step.observation.get("booking_id"), str)
                         and step.observation.get("status") == "confirmed"
-                        for step in state["trace"] + trace
+                        for step in current_trace
                     )
                     latest_mutation = next(
                         (
                             step
-                            for step in reversed(state["trace"] + trace)
+                            for step in reversed(current_trace)
                             if step.action in {"create_booking", "cancel_booking"}
                         ),
                         None,
+                    )
+                    latest_booking_result = next(
+                        (
+                            step
+                            for step in reversed(current_trace)
+                            if step.action
+                            in {"create_booking", "user_bookings", "cancel_booking"}
+                        ),
+                        None,
+                    )
+                    authoritative_booking_result = (
+                        latest_booking_result is not None
+                        and (
+                            (
+                                latest_booking_result.action == "create_booking"
+                                and isinstance(latest_booking_result.observation, dict)
+                                and isinstance(
+                                    latest_booking_result.observation.get("booking_id"),
+                                    str,
+                                )
+                                and latest_booking_result.observation.get("status")
+                                == "confirmed"
+                            )
+                            or (
+                                latest_booking_result.action == "user_bookings"
+                                and isinstance(latest_booking_result.observation, list)
+                            )
+                            or (
+                                latest_booking_result.action == "cancel_booking"
+                                and isinstance(latest_booking_result.observation, dict)
+                                and isinstance(
+                                    latest_booking_result.observation.get("booking_id"),
+                                    str,
+                                )
+                                and latest_booking_result.observation.get("status")
+                                == "cancelled"
+                            )
+                        )
                     )
                     mutation_succeeded = (
                         latest_mutation is not None
@@ -865,28 +979,45 @@ class SimpleReActAgent:
                             else "cancelled"
                         )
                     )
-                    if (
-                        re.search(r"\bготово\b", candidate_answer, re.IGNORECASE)
-                        and (
-                            (state["booking_requested"] and not successful_creation)
-                            or (
-                                latest_mutation is not None
-                                and not mutation_succeeded
-                            )
+                    unsupported_booking_claim = (
+                        BOOKING_SUCCESS_PATTERN.search(candidate_answer)
+                        and not successful_creation
+                    )
+                    unsupported_completion = (
+                        state["booking_requested"]
+                        and re.search(r"\bготово\b", candidate_answer, re.IGNORECASE)
+                        and not successful_creation
+                    )
+                    failed_mutation_completion = (
+                        latest_mutation is not None
+                        and not mutation_succeeded
+                        and re.search(r"\bготово\b", candidate_answer, re.IGNORECASE)
+                    )
+                    if authoritative_booking_result:
+                        final_answer = format_booking_result(
+                            candidate_answer,
+                            current_trace,
                         )
+                        observation = "Ответ сформирован по результатам сервиса бронирований."
+                    elif contains_non_russian_script(candidate_answer):
+                        final_answer = NON_RUSSIAN_ANSWER
+                        observation = "Ответ отклонён: обнаружен не русский письменный знак."
+                    elif (
+                        unsupported_booking_claim
+                        or unsupported_completion
+                        or failed_mutation_completion
                     ):
                         final_answer = UNVERIFIED_FACTS_ANSWER
                         observation = "Создание бронирования не подтверждено сервисом."
                     elif answer_is_grounded(
                         candidate_answer,
-                        state["trace"] + trace,
+                        current_trace,
                     ):
                         final_answer = format_booking_result(
                             include_fallback_flights(
-                                candidate_answer,
-                                state["trace"] + trace,
+                                candidate_answer, current_trace
                             ),
-                            state["trace"] + trace,
+                            current_trace,
                         )
                         observation = "Итоговый ответ принят."
                     else:
