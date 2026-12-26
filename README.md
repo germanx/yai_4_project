@@ -86,19 +86,18 @@ uv sync
 uv run pytest -q
 ```
 
-Отдельный запуск тестов сервиса бронирований:
+> утилита для общения с агентом
+uvx --from ./agent-cli ai-flight-chat http://localhost:8000
 
-```bash
-cd booking-service
-uv sync
-uv run pytest -q
-```
 
 ## Примеры запросов к чату
 
 `POST /chat` принимает поля `user_id`, `session_id` и `message`. Чтобы продолжить диалог, используйте ту же пару идентификаторов; для изоляции контекста другого пользователя задайте другой `user_id`.
 
 Для поиска рейсов укажите дату вылета: если её нет, ассистент сначала попросит уточнение и не будет выбирать дату самостоятельно. Поиск рейса или уточнение даты не создаёт бронь — для этого нужна явная просьба пользователя.
+
+После успешного создания брони ответ содержит её идентификатор и подтверждённый сервисом статус. Список бронирований показывает идентификаторы и статусы из сервиса; после отмены чат сообщает статус `cancelled` (отменено).
+
 
 Список аэропортов:
 
@@ -132,6 +131,17 @@ curl -X POST http://localhost:8000/chat \
   }'
 ```
 
+search without date
+```bash
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Найди рейс из Шереметьево в Казань"}'
+
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"10 октября 2026 года, только прямой"}'
+```
+
 В следующем запросе используйте идентификатор рейса, полученный в ответе поиска:
 
 ```bash
@@ -144,11 +154,30 @@ curl -X POST http://localhost:8000/chat \
   }'
 ```
 
-Make Booking
+Booking & cancelation 1
 ```bash
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \
   -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Забронируй рейс U6-1360 на 2026-10-10"}'
+
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"покажи список бронирований"}'
+
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Отмени бронирование booking-001"}'
+```
+
+Booking & cancelation 2
+```bash
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Забронируй рейс SU-100"}'
+
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-f231050473ae4d83a151ecc37cddc1bf","session_id":"session-4af6186272034bf39582d94fdf0bb169","message":"Забронируй рейс SU-100 на 2026-10-10"}'
 
 curl http://localhost:8000/chat \
   -H "Content-Type: application/json" \

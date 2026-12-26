@@ -444,6 +444,12 @@ STATUS_PATTERNS = {
         re.IGNORECASE,
     ),
 }
+BOOKING_SUCCESS_PATTERN = re.compile(
+    r"\b(?:забронирован\w*|"
+    r"брон[ья]\s+(?:создан\w*|оформлен\w*|подтвержден\w*|подтверждён\w*)|"
+    r"бронировани\w*\s+(?:создан\w*|оформлен\w*|подтвержден\w*|подтверждён\w*))\b",
+    re.IGNORECASE,
+)
 NON_AIRPORT_CODES = {
     "API",
     "EUR",
@@ -559,6 +565,10 @@ def answer_is_grounded(answer: str, trace: list[AgentStep]) -> bool:
         for status, pattern in STATUS_PATTERNS.items()
         if pattern.search(answer)
     }
+    if BOOKING_SUCCESS_PATTERN.search(answer) and not any(
+        "confirmed" in statuses for statuses in booking_statuses.values()
+    ):
+        return False
     if answer_statuses:
         answer_booking_ids = {
             booking_id.lower()
@@ -576,6 +586,78 @@ def answer_is_grounded(answer: str, trace: list[AgentStep]) -> bool:
             return False
 
     return True
+
+
+def booking_status_label(status: str) -> str:
+    labels = {
+        "confirmed": "подтверждено",
+        "cancelled": "отменено",
+    }
+    return f"{status} ({labels[status]})" if status in labels else status
+
+
+def format_booking_result(answer: str, trace: list[AgentStep]) -> str:
+    booking_step = next(
+        (
+            step
+            for step in reversed(trace)
+            if step.action in {"create_booking", "user_bookings", "cancel_booking"}
+        ),
+        None,
+    )
+    if booking_step is None:
+        return answer
+
+    if booking_step.action == "user_bookings":
+        bookings = booking_step.observation
+        if not isinstance(bookings, list):
+            return answer
+        if not bookings:
+            return "Бронирования не найдены."
+
+        lines = ["Бронирования:"]
+        for booking in bookings:
+            if not isinstance(booking, dict):
+                continue
+            booking_id = booking.get("booking_id")
+            if not isinstance(booking_id, str):
+                continue
+            flight_id = booking.get("flight_id")
+            status = booking.get("status")
+            details = []
+            if isinstance(flight_id, str):
+                details.append(f"рейс {flight_id}")
+            if isinstance(status, str):
+                details.append(f"статус: {booking_status_label(status)}")
+            suffix = f" — {', '.join(details)}" if details else ""
+            lines.append(f"- {booking_id}{suffix}")
+        return "\n".join(lines) if len(lines) > 1 else "Бронирования не найдены."
+
+    booking = booking_step.observation
+    if not isinstance(booking, dict):
+        return answer
+    booking_id = booking.get("booking_id")
+    status = booking.get("status")
+    if not isinstance(booking_id, str) or not isinstance(status, str):
+        return answer
+
+    if booking_step.action == "cancel_booking":
+        return (
+            f"Бронирование {booking_id} отменено. "
+            f"Статус: {booking_status_label(status)}."
+        )
+
+    if answer.strip().casefold() in {"готово", "готово."}:
+        return (
+            f"Бронирование создано. Идентификатор: {booking_id}. "
+            f"Статус: {booking_status_label(status)}."
+        )
+    additions = []
+    if booking_id.casefold() not in answer.casefold():
+        additions.append(f"Идентификатор бронирования: {booking_id}.")
+    if status.casefold() not in answer.casefold():
+        additions.append(f"Статус: {booking_status_label(status)}.")
+    return f"{answer.rstrip()} {' '.join(additions)}".strip()
 
 
 # Результат отделяет публичный ответ от истории и диагностического журнала
@@ -755,12 +837,55 @@ class SimpleReActAgent:
                 if name == "finish":
                     # finish сохраняет финальный ответ и завершает ReAct-цикл
                     candidate_answer = str(arguments.get("answer", ""))
-                    if answer_is_grounded(
+                    successful_creation = any(
+                        step.action == "create_booking"
+                        and isinstance(step.observation, dict)
+                        and isinstance(step.observation.get("booking_id"), str)
+                        and step.observation.get("status") == "confirmed"
+                        for step in state["trace"] + trace
+                    )
+                    latest_mutation = next(
+                        (
+                            step
+                            for step in reversed(state["trace"] + trace)
+                            if step.action in {"create_booking", "cancel_booking"}
+                        ),
+                        None,
+                    )
+                    mutation_succeeded = (
+                        latest_mutation is not None
+                        and isinstance(latest_mutation.observation, dict)
+                        and isinstance(
+                            latest_mutation.observation.get("booking_id"), str
+                        )
+                        and latest_mutation.observation.get("status")
+                        == (
+                            "confirmed"
+                            if latest_mutation.action == "create_booking"
+                            else "cancelled"
+                        )
+                    )
+                    if (
+                        re.search(r"\bготово\b", candidate_answer, re.IGNORECASE)
+                        and (
+                            (state["booking_requested"] and not successful_creation)
+                            or (
+                                latest_mutation is not None
+                                and not mutation_succeeded
+                            )
+                        )
+                    ):
+                        final_answer = UNVERIFIED_FACTS_ANSWER
+                        observation = "Создание бронирования не подтверждено сервисом."
+                    elif answer_is_grounded(
                         candidate_answer,
                         state["trace"] + trace,
                     ):
-                        final_answer = include_fallback_flights(
-                            candidate_answer,
+                        final_answer = format_booking_result(
+                            include_fallback_flights(
+                                candidate_answer,
+                                state["trace"] + trace,
+                            ),
                             state["trace"] + trace,
                         )
                         observation = "Итоговый ответ принят."
@@ -1132,7 +1257,7 @@ class SimpleReActAgent:
         self,
         user_id: str,
         booking_id: str,
-    ) -> dict[str, Any] | str:
+    ) -> dict[str, Any]:
         """Отменяет бронирование, предварительно убедившись, что оно принадлежит пользователю."""
         bookings = await self._user_bookings(user_id)
         if not any(str(b.get("booking_id") or b.get("id")) == str(booking_id) for b in bookings):
@@ -1145,9 +1270,29 @@ class SimpleReActAgent:
                 "cancel_booking",
                 params={"user_id": user_id},
             )
-            if response.status_code == 204 or not response.content:
-                return f"Бронирование {booking_id} успешно отменено."
-            return response.json()
+            if response.content:
+                result = response.json()
+                if (
+                    isinstance(result, dict)
+                    and result.get("booking_id") == booking_id
+                    and result.get("status") == "cancelled"
+                ):
+                    return result
+            updated_bookings = await self._user_bookings(user_id)
+            updated_booking = next(
+                (
+                    booking
+                    for booking in updated_bookings
+                    if str(booking.get("booking_id") or booking.get("id"))
+                    == str(booking_id)
+                ),
+                None,
+            )
+            if updated_booking is None or updated_booking.get("status") != "cancelled":
+                raise RuntimeError(
+                    f"Сервис не подтвердил отмену бронирования {booking_id}."
+                )
+            return updated_booking
         except httpx.HTTPError as e:
             raise booking_service_error("отмена бронирования", e) from e
         

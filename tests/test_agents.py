@@ -27,12 +27,16 @@ def test_cancel_booking_sends_user_id_to_booking_service(
     agent = SimpleReActAgent.__new__(SimpleReActAgent)
     agent._booking_service_url = "http://booking-service:8671"
     agent._user_bookings = AsyncMock(
-        return_value=[{"booking_id": "booking-001", "status": "confirmed"}]
+        side_effect=[
+            [{"booking_id": "booking-001", "status": "confirmed"}],
+            [{"booking_id": "booking-001", "status": "cancelled"}],
+        ]
     )
 
     result = asyncio.run(agent._cancel_booking("user-42", "booking-001"))
 
-    assert result == "Бронирование booking-001 успешно отменено."
+    assert result == {"booking_id": "booking-001", "status": "cancelled"}
+    assert agent._user_bookings.await_count == 2
     assert len(requests) == 1
     assert requests[0].method == "DELETE"
     assert requests[0].url.params["user_id"] == "user-42"

@@ -91,13 +91,6 @@ def finish_from_tool(
     return finish(f"Код аэропорта Казани: {airport['code']}")
 
 
-def finish_from_booking(
-    messages: list[dict[str, Any]],
-) -> tuple[str, dict[str, Any]]:
-    result = json.loads(messages[-1]["content"])
-    return finish(f"Создано бронирование: {result['booking_id']}")
-
-
 def connect_booking_service(
     monkeypatch: pytest.MonkeyPatch,
     booking_app: Any,
@@ -330,7 +323,7 @@ def test_searches_and_books_a_flight(
                 "create_booking",
                 {"thought": "Забронировать выбранный рейс.", "flight_id": "SU-100"},
             ),
-            finish_from_booking,
+            finish("Готово"),
         ]
     )
     client = chat_client(monkeypatch, booking_app, llm)
@@ -350,8 +343,30 @@ def test_searches_and_books_a_flight(
 
     assert response.status_code == 200
     assert len(bookings) == 1
+    assert bookings[0]["booking_id"] in response.json()["answer"]
     assert bookings[0]["flight_id"] == "SU-100"
     assert bookings[0]["status"] == "confirmed"
+    assert "confirmed (подтверждено)" in response.json()["answer"]
+
+
+def test_does_not_confirm_booking_without_service_result(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    llm = ScriptedLLM([finish("Готово, бронирование создано.")])
+    client = chat_client(monkeypatch, booking_app, llm)
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-unconfirmed-booking",
+            "session_id": "session-unconfirmed-booking",
+            "message": "Забронируй рейс SU-100 на 2026-10-10.",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"].startswith("Не могу подтвердить")
 
 
 def test_does_not_search_using_a_date_not_given_by_the_user(
@@ -633,25 +648,23 @@ def test_shows_only_current_users_bookings(
             "/bookings",
             json={"user_id": "user-list", "flight_id": "SU-100"},
         ).json()
+        cancelled_booking = booking_client.post(
+            "/bookings",
+            json={"user_id": "user-list", "flight_id": "S7-210"},
+        ).json()
+        booking_client.delete(
+            f"/bookings/{cancelled_booking['booking_id']}",
+            params={"user_id": "user-list"},
+        )
         other_booking = booking_client.post(
             "/bookings",
             json={"user_id": "user-other", "flight_id": "SU-100"},
         ).json()
 
-    def finish_with_bookings(
-        messages: list[dict[str, Any]],
-    ) -> tuple[str, dict[str, Any]]:
-        bookings = json.loads(messages[-1]["content"])
-        details = "; ".join(
-            f"{item['booking_id']}: рейс {item['flight_id']}, статус {item['status']}"
-            for item in bookings
-        )
-        return finish(f"Ваши бронирования: {details}")
-
     llm = ScriptedLLM(
         [
             ("user_bookings", {"thought": "Показать бронирования пользователя."}),
-            finish_with_bookings,
+            finish("Готово"),
         ]
     )
     client = chat_client(monkeypatch, booking_app, llm)
@@ -669,6 +682,9 @@ def test_shows_only_current_users_bookings(
     answer = response.json()["answer"]
     assert own_booking["booking_id"] in answer
     assert own_booking["flight_id"] in answer
+    assert "confirmed (подтверждено)" in answer
+    assert cancelled_booking["booking_id"] in answer
+    assert "cancelled (отменено)" in answer
     assert other_booking["booking_id"] not in answer
 
 
@@ -683,13 +699,6 @@ def test_views_and_cancels_a_booking(
         )
     booking_id = created.json()["booking_id"]
 
-    def finish_if_cancelled(
-        messages: list[dict[str, Any]],
-    ) -> tuple[str, dict[str, Any]]:
-        bookings = json.loads(messages[-1]["content"])
-        state = next(item["status"] for item in bookings if item["booking_id"] == booking_id)
-        return finish(f"Статус бронирования: {state}")
-
     llm = ScriptedLLM(
         [
             ("user_bookings", {"thought": "Показать бронирования."}),
@@ -697,8 +706,7 @@ def test_views_and_cancels_a_booking(
                 "cancel_booking",
                 {"thought": "Отменить бронирование.", "booking_id": booking_id},
             ),
-            ("user_bookings", {"thought": "Проверить статус."}),
-            finish_if_cancelled,
+            finish("Готово"),
         ]
     )
     client = chat_client(monkeypatch, booking_app, llm)
@@ -715,7 +723,8 @@ def test_views_and_cancels_a_booking(
         bookings = booking_client.get("/users/user-cancel/bookings").json()
 
     assert response.status_code == 200
-    assert response.json()["answer"] == "Статус бронирования: cancelled"
+    assert booking_id in response.json()["answer"]
+    assert "cancelled (отменено)" in response.json()["answer"]
     assert bookings[0]["status"] == "cancelled"
 
 
