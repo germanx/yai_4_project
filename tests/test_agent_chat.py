@@ -340,7 +340,9 @@ def test_searches_and_books_a_flight(
         json={
             "user_id": "user-booking",
             "session_id": "session-booking",
-            "message": "Найди и забронируй прямой рейс в Казань.",
+            "message": (
+                "Найди и забронируй прямой рейс в Казань на 2026-10-10."
+            ),
         },
     )
     with TestClient(booking_app) as booking_client:
@@ -350,6 +352,137 @@ def test_searches_and_books_a_flight(
     assert len(bookings) == 1
     assert bookings[0]["flight_id"] == "SU-100"
     assert bookings[0]["status"] == "confirmed"
+
+
+def test_does_not_search_using_a_date_not_given_by_the_user(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def unexpected_request(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500, request=request)
+
+    llm = ScriptedLLM(
+        [
+            (
+                "flight_list",
+                {
+                    "thought": "Найти рейс.",
+                    "origin": "SVO",
+                    "destination": "KZN",
+                    "departure_date": "2023-11-05",
+                },
+            ),
+            finish("Уточните, пожалуйста, дату вылета."),
+        ]
+    )
+    client = chat_client(
+        monkeypatch,
+        booking_app,
+        llm,
+        booking_handler=unexpected_request,
+    )
+
+    response = client.post(
+        "/chat",
+        json={
+            "user_id": "user-date-required",
+            "session_id": "session-date-required",
+            "message": "Найди рейс из Шереметьево в Казань.",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Уточните, пожалуйста, дату вылета."
+    assert requests == []
+
+
+def test_date_clarification_does_not_authorize_booking(
+    monkeypatch: pytest.MonkeyPatch,
+    booking_app: Any,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def booking_handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET" and request.url.path == "/flights":
+            return httpx.Response(
+                200,
+                request=request,
+                json=[
+                    {
+                        "flight_id": "SU-100",
+                        "origin": "SVO",
+                        "destination": "KZN",
+                        "departure_at": "2026-10-10T09:00:00+03:00",
+                        "arrival_at": "2026-10-10T10:35:00+03:00",
+                        "direct": True,
+                        "price": 7500,
+                        "currency": "RUB",
+                        "seats_available": 8,
+                    }
+                ],
+            )
+        return httpx.Response(500, request=request)
+
+    llm = ScriptedLLM(
+        [
+            (
+                "flight_list",
+                {
+                    "thought": "Найти рейс.",
+                    "origin": "SVO",
+                    "destination": "KZN",
+                    "departure_date": "2023-11-05",
+                },
+            ),
+            finish("Уточните, пожалуйста, дату вылета."),
+            (
+                "flight_list",
+                {
+                    "thought": "Найти рейс на уточнённую дату.",
+                    "origin": "SVO",
+                    "destination": "KZN",
+                    "departure_date": "2026-10-10",
+                    "direct_only": True,
+                },
+            ),
+            (
+                "create_booking",
+                {"thought": "Забронировать найденный рейс.", "flight_id": "SU-100"},
+            ),
+            finish("Найден прямой рейс SU-100."),
+        ]
+    )
+    client = chat_client(
+        monkeypatch,
+        booking_app,
+        llm,
+        booking_handler=booking_handler,
+    )
+
+    initial = client.post(
+        "/chat",
+        json={
+            "user_id": "user-no-implicit-booking",
+            "session_id": "session-no-implicit-booking",
+            "message": "Найди рейс из Шереметьево в Казань.",
+        },
+    )
+    clarified = client.post(
+        "/chat",
+        json={
+            "user_id": "user-no-implicit-booking",
+            "session_id": "session-no-implicit-booking",
+            "message": "10 октября 2026 года, только прямой.",
+        },
+    )
+
+    assert initial.status_code == clarified.status_code == 200
+    assert clarified.json()["answer"] == "Найден прямой рейс SU-100."
+    assert [request.method for request in requests] == ["GET"]
 
 
 def test_chat_rejects_duplicate_active_booking(

@@ -3,6 +3,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from operator import add
 from time import perf_counter
 from typing import Annotated, Any, TypedDict
@@ -93,6 +94,75 @@ REQUIRED_TOOL_FIELDS: dict[str, dict[str, str]] = {
     "cancel_booking": {"booking_id": "номер бронирования"},
 }
 
+RUSSIAN_MONTHS = {
+    "января": 1,
+    "февраля": 2,
+    "марта": 3,
+    "апреля": 4,
+    "мая": 5,
+    "июня": 6,
+    "июля": 7,
+    "августа": 8,
+    "сентября": 9,
+    "октября": 10,
+    "ноября": 11,
+    "декабря": 12,
+}
+EXPLICIT_DATE_PATTERNS = (
+    re.compile(r"\b(?P<year>20\d{2})-(?P<month>\d{1,2})-(?P<day>\d{1,2})\b"),
+    re.compile(r"\b(?P<day>\d{1,2})[./](?P<month>\d{1,2})[./](?P<year>20\d{2})\b"),
+    re.compile(
+        r"\b(?P<day>\d{1,2})\s+"
+        r"(?P<month>января|февраля|марта|апреля|мая|июня|июля|августа|"
+        r"сентября|октября|ноября|декабря)\s+"
+        r"(?P<year>20\d{2})(?:\s+года?)?\b",
+        re.IGNORECASE,
+    ),
+)
+BOOKING_REQUEST_PATTERN = re.compile(
+    r"\b(?:забронируй|забронировать|"
+    r"оформи(?:те)?\s+(?:бронь|бронирование)|"
+    r"оформить\s+(?:бронь|бронирование)|"
+    r"создай(?:те)?\s+бронирование|"
+    r"создать\s+бронирование|"
+    r"купи(?:те)?\s+билет|купить\s+билет)\b",
+    re.IGNORECASE,
+)
+NEGATED_BOOKING_REQUEST_PATTERN = re.compile(
+    r"\b(?:не\s+(?:надо|нужно)\s+|не\s+|пока\s+не\s+)"
+    r"(?:забронируй|забронировать|оформи(?:те)?|оформить|"
+    r"создай(?:те)?|создать|купи(?:те)?|купить)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_explicit_dates(messages: list[str]) -> set[str]:
+    dates: set[str] = set()
+    for message in messages:
+        for pattern in EXPLICIT_DATE_PATTERNS:
+            for match in pattern.finditer(message):
+                values = match.groupdict()
+                month_value = values["month"]
+                month = (
+                    RUSSIAN_MONTHS[month_value.casefold()]
+                    if not month_value.isdigit()
+                    else int(month_value)
+                )
+                try:
+                    date_value = date(int(values["year"]), month, int(values["day"]))
+                except ValueError:
+                    continue
+                dates.add(date_value.isoformat())
+    return dates
+
+
+def explicitly_requests_booking(message: str) -> bool:
+    for match in BOOKING_REQUEST_PATTERN.finditer(message):
+        preceding_text = message[max(0, match.start() - 30) : match.start()]
+        if not NEGATED_BOOKING_REQUEST_PATTERN.search(preceding_text):
+            return True
+    return False
+
 
 # Системный промпт задаёт протокол ReAct для каждого шага графа
 # thought хранит явное рассуждение, а finish завершает цикл
@@ -104,6 +174,10 @@ SYSTEM_PROMPT = (
     "thought: что уже известно и что нужно сделать дальше. "
     "Перед вызовом инструмента проверь, что все необходимые данные явно указаны "
     "пользователем или получены из результатов предыдущих инструментов. Ничего не додумывай. "
+    "Перед поиском рейса обязательно получи от пользователя точную дату вылета; не выбирай дату сам "
+    "и не используй дату, которой пользователь не называл. Если даты нет, уточни её до поиска. "
+    "Вызывай create_booking только после явной просьбы пользователя забронировать или купить билет; "
+    "одного поиска рейса или уточнения его даты недостаточно для бронирования. "
     "Если данных не хватает, не вызывай инструмент: заверши ход через finish и задай "
     "пользователю конкретный уточняющий вопрос. "
     "При поиске рейсов текущие явные условия пользователя важнее сохранённых предпочтений. "
@@ -526,6 +600,8 @@ class AgentState(TypedDict):
     user_id: str
     preferences: dict[str, Any]
     search_overrides: dict[str, Any]
+    explicit_departure_dates: set[str]
+    booking_requested: bool
 
 
 class SimpleReActAgent:
@@ -612,6 +688,16 @@ class SimpleReActAgent:
                 "user_id": user_id,
                 "preferences": preferences or {},
                 "search_overrides": search_overrides or {},
+                "explicit_departure_dates": extract_explicit_dates(
+                    [
+                        item["content"]
+                        for item in messages
+                        if item.get("role") == "user"
+                        and isinstance(item.get("content"), str)
+                    ]
+                    + [message]
+                ),
+                "booking_requested": explicitly_requests_booking(message),
                 "final_answer": None,
             }
         )
@@ -694,6 +780,21 @@ class SimpleReActAgent:
                             "Не хватает данных: "
                             f"{', '.join(missing_fields)}. "
                             "Уточни их у пользователя перед повторным вызовом."
+                        )
+
+                    if (
+                        name == "flight_list"
+                        and arguments.get("departure_date")
+                        not in state["explicit_departure_dates"]
+                    ):
+                        raise ValueError(
+                            "Дата вылета не была явно указана пользователем. "
+                            "Уточни дату перед поиском."
+                        )
+                    if name == "create_booking" and not state["booking_requested"]:
+                        raise ValueError(
+                            "Пользователь явно не просил оформить бронирование. "
+                            "Не создавай его без такой просьбы."
                         )
 
                     # Остальные имена разрешаются через реестр экземпляра
